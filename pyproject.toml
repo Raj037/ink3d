@@ -24,6 +24,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dinovol = [
+    "timm>=1.0",
+    "einops>=0.7",
+]
 dev = [
     "pytest>=7.4",
 ]
