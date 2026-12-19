@@ -140,12 +140,11 @@ def _load_stos_m1(ckpt_path: Path, villa_dir: Path, device: torch.device):
     from vesuvius.ink_detection.stos.model import (  # type: ignore[import-not-found]
         ink_logits,
         load_checkpoint,
-        shown_ct,
     )
 
     model, _ = load_checkpoint(ckpt_path, weights="teacher", device=device)
     model.eval()
-    return model, ink_logits, shown_ct
+    return model, ink_logits
 
 
 @torch.no_grad()
@@ -155,7 +154,8 @@ def _predict_stos_m1(
     voxel_size_um: float,
     device: torch.device,
 ) -> np.ndarray:
-    model, ink_logits_fn, shown_ct_fn = m1_bundle
+    del voxel_size_um  # official stos/infer.py passes default spacing=1.0
+    model, ink_logits_fn = m1_bundle
     raw_t = torch.from_numpy(ct_raw).to(device)
     if raw_t.dtype == torch.uint8:
         ct_f = raw_t.float() / 255.0
@@ -164,9 +164,9 @@ def _predict_stos_m1(
     else:
         ct_f = raw_t.float()
     valid = raw_t > 0
-    shown = shown_ct_fn(ct_f.unsqueeze(0), valid.unsqueeze(0), model.config.standardization)
-    spacing = torch.tensor([float(voxel_size_um)], dtype=torch.float32, device=device)
-    field = model(shown.unsqueeze(1), spacing)  # (1, C, d, h, w)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        field = model(ct_f.unsqueeze(0), valid.unsqueeze(0))  # (1, C, d, h, w)
     b, c, fd, fh, fw = field.shape
     flat = field.permute(0, 2, 3, 4, 1).reshape(-1, c)
     logits = ink_logits_fn(model.ink, flat).view(b, 1, fd, fh, fw)
