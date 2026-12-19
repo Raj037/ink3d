@@ -304,3 +304,252 @@ def test_smoke_train_eval_infer_pipeline(tmp_path: Path) -> None:
         }
     ]
     plot_qualitative_overlays(demo_ex, list(demo_summary["models"].keys()), plot_dir / "layout_check_overlays.png")
+
+
+def test_phase3_rectodino_v2_loss_air_mining_and_cli(tmp_path: Path) -> None:
+    from ink3d.eval import compute_air_fp_rate
+    from ink3d.infer import extract_tangential_slab, save_tangential_preview_png
+    from ink3d.losses import ScribbleInkLoss
+    from ink3d.models import RectoDINOv2
+    from ink3d.train import compute_physics_balanced_weights, inject_air_negatives
+
+    # 1. Multi-scale DummyDinoExtractor + RectoDINOv2 shapes & sheet-gating behavior
+    dummy = DummyDinoExtractor(embed_dim=128, skip_channels=(16, 32, 64))
+    x = torch.randn(1, 1, 32, 32, 32)
+    ms = dummy.forward_multiscale(x)
+    assert ms["tokens"].shape == (1, 128, 4, 4, 4)
+    assert [s.shape for s in ms["skips"]] == [
+        (1, 16, 32, 32, 32),
+        (1, 32, 16, 16, 16),
+        (1, 64, 8, 8, 8),
+    ]
+    model = RectoDINOv2(
+        dino_dim=128,
+        dino_skip_channels=(16, 32, 64),
+        widths=(8, 16, 24, 32),
+        dropout_p=0.15,
+    )
+    out = model(x, dino_tokens=ms["tokens"], dino_skips=ms["skips"], radial_zyx=torch.zeros(1, 3, 32, 32, 32))
+    assert set(out.keys()) == {"ink_logits", "raw_ink_logits", "sheet_logits"}
+    # Sheet gate must strictly suppress ink_logits when sheet_logits < 0
+    assert torch.all(out["ink_logits"][out["sheet_logits"] < 0] < out["raw_ink_logits"][out["sheet_logits"] < 0])
+
+    # 2. Label smoothing & air_bleed_weight in ScribbleInkLoss
+    crit = ScribbleInkLoss(bleed_weight=0.5, air_bleed_weight=0.5, sheet_aux_weight=0.25, label_smoothing=0.08)
+    lbl_t = torch.full((1, 4, 4, 4), LABEL_IGNORE, dtype=torch.long)
+    lbl_t[0, 0, 0, 0] = LABEL_INK
+    lbl_t[0, 0, 0, 1] = LABEL_NO_INK
+    lbl_t[0, 0, 0, 2] = LABEL_AIR
+    lbl_t[0, 0, 0, 3] = LABEL_VERSO
+    fake_logits = torch.full((1, 1, 4, 4, 4), 2.0, requires_grad=True)
+    ld = crit(fake_logits, lbl_t)
+    assert float(ld["air_bleed_loss"].item()) > 0.7
+    assert float(ld["bleed_loss"].item()) > 0.7
+    ld["total_loss"].backward()
+
+    # 3. Conservative air mining ignores border zeros & preserves labeled ink
+    ct_air = np.full((24, 24, 24), 150, dtype=np.uint8)
+    ct_air[0:2, :, :] = 0  # masked border
+    ct_air[10:16, 10:16, 10:16] = 15  # dark air cavity
+    lbl_air = np.full((24, 24, 24), LABEL_IGNORE, dtype=np.int8)
+    lbl_air[12, 12, 12] = LABEL_INK
+    mined = inject_air_negatives(ct_air, lbl_air, max_air_samples=50)
+    assert mined[12, 12, 12] == LABEL_INK
+    assert int((mined[0:2, :, :] == LABEL_AIR).sum()) == 0
+    assert int((mined == LABEL_AIR).sum()) > 0
+
+    prob_bad = np.full_like(ct_air, 0.9, dtype=np.float32)
+    assert abs(compute_air_fp_rate(ct_air, prob_bad, lbl_air) - 0.9) < 1e-5
+
+    # 4. Physics-balanced weights sum to 1.0
+    recs = [
+        {"scroll": "PHerc0139"},
+        {"scroll": "PHerc0500P2"},
+        {"scroll": "PHerc1667"},
+        {"scroll": "PHercParis4"},
+    ]
+    ws = compute_physics_balanced_weights(recs, include_val_scrolls=False)
+    assert abs(sum(ws) - 1.0) < 1e-9
+    assert abs(ws[0] + ws[1] - 0.50) < 1e-9
+    assert abs(ws[2] - 0.35) < 1e-9
+
+    # 5. CLI smoke: train M5 (--ram-cache, --grad-accum, --mine-air-negatives, --physics-balanced, --ema-decay)
+    cache_dir = tmp_path / "cache_v3"
+    runs_dir = tmp_path / "runs_v3"
+    eval_dir = tmp_path / "eval_v3"
+    rng = np.random.default_rng(7)
+    records = []
+    for split, scroll in [
+        ("train", "PHerc0139"),
+        ("train", "PHerc1667"),
+        ("val_unseen", "PHerc0814"),
+        ("val_unseen", "PHerc0009B"),
+    ]:
+        sc_dir = cache_dir / split / scroll
+        sc_dir.mkdir(parents=True)
+        ct = rng.integers(100, 200, size=(32, 32, 32), dtype=np.uint8)
+        ct[2:8, 2:8, 2:8] = 12  # air cavity
+        lbl = np.full((32, 32, 32), LABEL_IGNORE, dtype=np.int8)
+        lbl[16, 10:18, 12] = LABEL_INK
+        lbl[16, 20:28, 12] = LABEL_NO_INK
+        lbl[22, 10:16, 12] = LABEL_VERSO
+        ct[lbl == LABEL_INK] = 245
+        rel = f"{split}/{scroll}/c0.npz"
+        np.savez_compressed(cache_dir / rel, ct=ct, label_map=lbl)
+        records.append(
+            {
+                "path": rel,
+                "scroll": scroll,
+                "split": split,
+                "voxel_size_um": 8.640 if scroll == "PHerc0009B" else 9.362,
+                "energy_kev": 116 if scroll == "PHerc0009B" else 113,
+                "origin_zyx": [0, 0, 0],
+                "shape_zyx": [32, 32, 32],
+                "label_counts": {"ink": 8, "no_ink": 8, "verso": 6},
+                "has_radial": False,
+                "phase_variants": [],
+            }
+        )
+    (cache_dir / "manifest.json").write_text(json.dumps({"crop_size": 32, "num_crops": len(records), "crops": records}))
+
+    m5_dir = runs_dir / "m5"
+    subprocess.run(
+        [
+            sys.executable, "-m", "ink3d.train",
+            "--model", "m5_rectodino_v2",
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(m5_dir),
+            "--epochs", "1",
+            "--batch-size", "1",
+            "--grad-accum", "2",
+            "--num-workers", "0",
+            "--widths", "8", "16", "24", "32",
+            "--label-smoothing", "0.08",
+            "--air-bleed-weight", "0.50",
+            "--dropout", "0.15",
+            "--ema-decay", "0.99",
+            "--ram-cache",
+            "--mine-air-negatives",
+            "--physics-balanced",
+            "--dummy-dino",
+            "--device", "cpu",
+        ],
+        check=True,
+    )
+    assert (m5_dir / "best.pt").is_file()
+
+    # Warm-start --init-from smoke test
+    m5b_dir = runs_dir / "m5b"
+    subprocess.run(
+        [
+            sys.executable, "-m", "ink3d.train",
+            "--model", "m5_rectodino_v2",
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(m5b_dir),
+            "--init-from", str(m5_dir / "best.pt"),
+            "--epochs", "1",
+            "--batch-size", "1",
+            "--num-workers", "0",
+            "--widths", "8", "16", "24", "32",
+            "--ram-cache",
+            "--dummy-dino",
+            "--device", "cpu",
+        ],
+        check=True,
+    )
+
+    subprocess.run(
+        [
+            sys.executable, "-m", "ink3d.eval",
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(eval_dir),
+            "--m5-ckpt", str(m5_dir / "best.pt"),
+            "--m5b-ckpt", str(m5b_dir / "best.pt"),
+            "--dummy-dino",
+            "--tta",
+            "--device", "cpu",
+        ],
+        check=True,
+    )
+    ev_summary = json.loads((eval_dir / "shootout_summary.json").read_text())
+    assert ev_summary["tta"] is True
+    assert "air_fp_rate" in ev_summary["models"]["M5_rectodino_v2"]["overall"]
+
+    # Tangential slab extractor & infer CLI --tta --tangential-preview-png
+    zz = np.arange(32, dtype=np.float32)[:, None, None]
+    sheet_ct = (np.exp(-((zz - 16.0) ** 2) / (2.0 * 1.5**2)) * 200.0 + 20.0) * np.ones((32, 32, 32), dtype=np.float32)
+    sheet_pr = np.exp(-((zz - 16.0) ** 2) / (2.0 * 1.0**2)) * np.ones((32, 32, 32), dtype=np.float32)
+    tan_ct, tan_pr, normal = extract_tangential_slab(sheet_ct, sheet_pr)
+    assert tan_ct.shape == tan_pr.shape == (32, 32)
+    assert abs(float(normal[0])) > 0.95  # normal points along Z
+
+    tan_png = tmp_path / "tan.png"
+    subprocess.run(
+        [
+            sys.executable, "-m", "ink3d.infer",
+            "--ckpt", str(m5_dir / "best.pt"),
+            "--volume", str(cache_dir / records[2]["path"]),
+            "--out", str(tmp_path / "pred_v3.npz"),
+            "--crop-size", "32",
+            "--overlap", "8",
+            "--tta",
+            "--dummy-dino",
+            "--device", "cpu",
+            "--tangential-preview-png", str(tan_png),
+        ],
+        check=True,
+    )
+    assert tan_png.is_file()
+
+    # Visual QA plots for Phase 3 6-model 2x2 layout and tangential slab view
+    plot_dir = Path(__file__).resolve().parent.parent / "outputs" / "smoke_qa"
+    plot_dir.mkdir(parents=True, exist_ok=True)
+    demo_v3 = {
+        "models": {
+            "M1_stos_zero_shot": {
+                "overall": {"roc_auc": 0.59, "pr_auc": 0.32, "neighbor_bleed_ratio": 1.30, "air_fp_rate": 0.14},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.80, "pr_auc": 0.58, "neighbor_bleed_ratio": 0.96, "air_fp_rate": 0.12},
+                    "PHerc0814": {"roc_auc": 0.50, "pr_auc": 0.28, "neighbor_bleed_ratio": 1.50, "air_fp_rate": 0.16},
+                },
+            },
+            "M2_dino_probe": {
+                "overall": {"roc_auc": 0.76, "pr_auc": 0.56, "neighbor_bleed_ratio": 0.78, "air_fp_rate": 0.22},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.83, "pr_auc": 0.67, "neighbor_bleed_ratio": 0.91, "air_fp_rate": 0.20},
+                    "PHerc0814": {"roc_auc": 0.74, "pr_auc": 0.54, "neighbor_bleed_ratio": 0.70, "air_fp_rate": 0.24},
+                },
+            },
+            "M3_resunet": {
+                "overall": {"roc_auc": 0.69, "pr_auc": 0.50, "neighbor_bleed_ratio": 0.97, "air_fp_rate": 0.18},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.81, "pr_auc": 0.68, "neighbor_bleed_ratio": 0.87, "air_fp_rate": 0.16},
+                    "PHerc0814": {"roc_auc": 0.64, "pr_auc": 0.44, "neighbor_bleed_ratio": 1.03, "air_fp_rate": 0.20},
+                },
+            },
+            "M4_rectodino": {
+                "overall": {"roc_auc": 0.80, "pr_auc": 0.57, "neighbor_bleed_ratio": 1.17, "air_fp_rate": 0.42},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.87, "pr_auc": 0.69, "neighbor_bleed_ratio": 0.83, "air_fp_rate": 0.40},
+                    "PHerc0814": {"roc_auc": 0.78, "pr_auc": 0.53, "neighbor_bleed_ratio": 1.36, "air_fp_rate": 0.44},
+                },
+            },
+            "M5_rectodino_v2": {
+                "overall": {"roc_auc": 0.88, "pr_auc": 0.71, "neighbor_bleed_ratio": 0.62, "air_fp_rate": 0.03},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.91, "pr_auc": 0.78, "neighbor_bleed_ratio": 0.58, "air_fp_rate": 0.02},
+                    "PHerc0814": {"roc_auc": 0.86, "pr_auc": 0.67, "neighbor_bleed_ratio": 0.66, "air_fp_rate": 0.04},
+                },
+            },
+            "M5b_rectodino_v2_ft": {
+                "overall": {"roc_auc": 0.90, "pr_auc": 0.74, "neighbor_bleed_ratio": 0.55, "air_fp_rate": 0.02},
+                "per_scroll": {
+                    "PHerc0009B": {"roc_auc": 0.92, "pr_auc": 0.80, "neighbor_bleed_ratio": 0.52, "air_fp_rate": 0.02},
+                    "PHerc0814": {"roc_auc": 0.88, "pr_auc": 0.70, "neighbor_bleed_ratio": 0.59, "air_fp_rate": 0.03},
+                },
+            },
+        }
+    }
+    plot_shootout_metrics(demo_v3, plot_dir / "layout_check_metrics_v3.png")
+    save_tangential_preview_png(sheet_ct, sheet_pr, plot_dir / "layout_check_tangential.png", "Demo Sheet (9.362 um)")
+

@@ -296,12 +296,26 @@ def _save_npz_atomic(path: Path, **arrays: np.ndarray) -> None:
     os.replace(tmp, path)
 
 
+def _parse_max_crops_map(raw: str | None) -> dict[str, int]:
+    if not raw:
+        return {}
+    out: dict[str, int] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, val = item.split(":", 1)
+        out[name.strip()] = int(val.strip())
+    return out
+
+
 def build_cache_for_scroll(
     spec: TrainingScrollSpec,
     table: pa.Table,
     *,
     transforms_dir: Path,
     out_dir: Path,
+    seed_cache_dir: Path | None = None,
     crop_size: int,
     max_crops: int | None,
     include_phase_variants: bool,
@@ -388,6 +402,15 @@ def build_cache_for_scroll(
         if not counts:
             continue
 
+        if not out_path.is_file() and seed_cache_dir is not None:
+            seed_path = seed_cache_dir / rel_path
+            if seed_path.is_file() and seed_path.stat().st_size > 0:
+                import shutil
+
+                tmp_copy = out_path.with_suffix(".tmp.npz")
+                shutil.copy2(seed_path, tmp_copy)
+                os.replace(tmp_copy, out_path)
+
         if out_path.is_file() and out_path.stat().st_size > 0:
             with np.load(out_path) as existing:
                 has_radial = "radial_zyx" in existing.files
@@ -469,8 +492,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--parquet", type=Path, required=True, help="Path to stos_ink_labels.parquet")
     parser.add_argument("--transforms-dir", type=Path, required=True, help="Directory to cache S3 JSONs")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output crop cache directory")
+    parser.add_argument("--seed-cache-dir", type=Path, default=None, help="Existing crop cache to reuse before S3 fetch")
     parser.add_argument("--crop-size", type=int, default=128)
     parser.add_argument("--max-crops-train-large", type=int, default=160)
+    parser.add_argument(
+        "--max-crops-map",
+        type=str,
+        default=None,
+        help="Optional per-scroll caps, e.g. 'PHerc0139:556,PHerc1667:700,PHercParis4:395'",
+    )
     parser.add_argument("--scrolls", nargs="*", default=None, help="Optional subset of training scrolls")
     parser.add_argument("--include-phase-variants", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -490,13 +520,16 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Loaded {table.num_rows} scribble rows.", flush=True)
 
     fs = s3fs.S3FileSystem(anon=True)
+    caps_map = _parse_max_crops_map(args.max_crops_map)
     all_records: list[dict] = []
     for name in scroll_names:
         if name not in TRAINING_SCROLLS:
             raise ValueError(f"Unknown training scroll {name!r}; expected one of {sorted(TRAINING_SCROLLS)}")
         spec = TRAINING_SCROLLS[name]
         default_cap = DEFAULT_MAX_CROPS.get(name)
-        if spec.cv_split == "val_unseen" or default_cap is None:
+        if name in caps_map:
+            cap = caps_map[name]
+        elif spec.cv_split == "val_unseen" or default_cap is None:
             cap = None
         elif args.max_crops_train_large is not None:
             cap = min(default_cap, int(args.max_crops_train_large))
@@ -508,6 +541,7 @@ def main(argv: list[str] | None = None) -> None:
                 table,
                 transforms_dir=args.transforms_dir,
                 out_dir=args.out_dir,
+                seed_cache_dir=args.seed_cache_dir,
                 crop_size=int(args.crop_size),
                 max_crops=cap,
                 include_phase_variants=bool(args.include_phase_variants),

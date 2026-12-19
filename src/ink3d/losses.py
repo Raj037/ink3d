@@ -30,12 +30,16 @@ class ScribbleInkLoss(nn.Module):
         self,
         *,
         bleed_weight: float = 0.50,
+        air_bleed_weight: float = 0.0,
         sheet_aux_weight: float = 0.25,
+        label_smoothing: float = 0.0,
         class_shares: dict[int, float] | None = None,
     ) -> None:
         super().__init__()
         self.bleed_weight = float(bleed_weight)
+        self.air_bleed_weight = float(air_bleed_weight)
         self.sheet_aux_weight = float(sheet_aux_weight)
+        self.label_smoothing = float(label_smoothing)
         self.class_shares = dict(class_shares or DEFAULT_CLASS_SHARES)
 
     def forward(
@@ -62,13 +66,26 @@ class ScribbleInkLoss(nn.Module):
 
         present_classes = [c for c in self.class_shares if bool((label_map == c).any())]
         if not present_classes:
-            return {"total_loss": zero, "bce_loss": zero, "bleed_loss": zero, "sheet_loss": zero}
+            return {
+                "total_loss": zero,
+                "bce_loss": zero,
+                "bleed_loss": zero,
+                "air_bleed_loss": zero,
+                "sheet_loss": zero,
+            }
 
         share_sum = sum(self.class_shares[c] for c in present_classes)
         bce_total = zero
+        eps = self.label_smoothing
         for cls_id in present_classes:
             mask = label_map == cls_id
-            target_val = 1.0 if cls_id == LABEL_INK else 0.0
+            if cls_id == LABEL_INK:
+                target_val = 1.0 - 0.5 * eps
+            elif cls_id == LABEL_NO_INK:
+                target_val = 0.5 * eps
+            else:
+                # Hard negatives (verso, verso_fibre, air) stay strictly 0.0
+                target_val = 0.0
             cls_logits = logits[mask].float()
             cls_targets = torch.full_like(cls_logits, target_val)
             w = self.class_shares[cls_id] / max(share_sum, 1e-9)
@@ -82,6 +99,14 @@ class ScribbleInkLoss(nn.Module):
         else:
             bleed_loss = zero
 
+        # Explicit air suppression penalty: suppress ink false positives inside empty air cavities
+        air_mask = label_map == LABEL_AIR
+        if bool(air_mask.any()) and self.air_bleed_weight > 0.0:
+            air_probs = torch.sigmoid(logits[air_mask].float())
+            air_bleed_loss = (air_probs * air_probs).mean()
+        else:
+            air_bleed_loss = zero
+
         # Auxiliary sheet-presence supervision (papyrus vs air) using labels from the same crop
         if sheet_logits is not None and self.sheet_aux_weight > 0.0:
             labeled_mask = label_map >= 0
@@ -94,10 +119,16 @@ class ScribbleInkLoss(nn.Module):
         else:
             sheet_loss = zero
 
-        total = bce_total + self.bleed_weight * bleed_loss + self.sheet_aux_weight * sheet_loss
+        total = (
+            bce_total
+            + self.bleed_weight * bleed_loss
+            + self.air_bleed_weight * air_bleed_loss
+            + self.sheet_aux_weight * sheet_loss
+        )
         return {
             "total_loss": total,
             "bce_loss": bce_total.to(device=device),
             "bleed_loss": bleed_loss.to(device=device),
+            "air_bleed_loss": air_bleed_loss.to(device=device),
             "sheet_loss": sheet_loss.to(device=device),
         }

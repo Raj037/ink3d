@@ -158,6 +158,9 @@ class DinoVolFeatureExtractor(nn.Module):
         self.backbone = backbone.to(target_device)
         self.patch_size: tuple[int, int, int] = _as_3tuple(model_cfg.get("patch_size", (8, 8, 8)))
         self.embed_dim: int = int(getattr(backbone, "embed_dim", model_cfg.get("embed_dim", 480)))
+        down_proj = getattr(backbone, "down_projection", None)
+        raw_skips = getattr(down_proj, "skip_channels", ())
+        self.skip_channels: tuple[int, ...] = tuple(int(c) for c in (raw_skips or ()))
         self.frozen = bool(frozen)
         self.unfreeze_last_n = int(unfreeze_last_n)
 
@@ -214,6 +217,46 @@ class DinoVolFeatureExtractor(nn.Module):
         return tokens.transpose(1, 2).contiguous().reshape(b, self.embed_dim, gd, gh, gw)
 
 
+    def forward_multiscale(
+        self,
+        ct_normalized: torch.Tensor,
+        *,
+        already_normalized: bool = True,
+    ) -> dict[str, Any]:
+        """Extract dense patch tokens and intermediate CNN skip maps from DINOVOL."""
+        if ct_normalized.ndim != 5 or ct_normalized.shape[1] != 1:
+            raise ValueError(f"Expected (B, 1, D, H, W) input, got {tuple(ct_normalized.shape)}")
+
+        b, _, d, h, w = ct_normalized.shape
+        pd, ph, pw = self.patch_size
+        if d % pd != 0 or h % ph != 0 or w % pw != 0:
+            raise ValueError(
+                f"Spatial shape {(d, h, w)} must be divisible by patch_size {self.patch_size}"
+            )
+
+        x = ct_normalized if already_normalized else robust_normalize_ct_3d(ct_normalized)
+        _configure_backbone_for_spatial_shape(self.backbone, (d, h, w))
+
+        prev_skips = getattr(self.backbone, "return_embed_skips", False)
+        self.backbone.return_embed_skips = True
+        try:
+            ctx = torch.no_grad() if self.frozen else torch.enable_grad()
+            with ctx:
+                outputs = self.backbone.forward_features(x, masks=None, view_kind="global")
+        finally:
+            self.backbone.return_embed_skips = prev_skips
+
+        tokens = outputs["x_norm_patchtokens"]
+        gd, gh, gw = d // pd, h // ph, w // pw
+        if tokens.shape[1] != gd * gh * gw:
+            raise RuntimeError(
+                f"Unexpected token count {tokens.shape[1]} for grid {(gd, gh, gw)}"
+            )
+        token_grid = tokens.transpose(1, 2).contiguous().reshape(b, self.embed_dim, gd, gh, gw)
+        skips = list(outputs.get("embed_skips") or [])
+        return {"tokens": token_grid, "skips": skips}
+
+
 class DummyDinoExtractor(nn.Module):
     """Lightweight deterministic stand-in for offline CPU/MPS testing without a 643 MB checkpoint."""
 
@@ -221,14 +264,37 @@ class DummyDinoExtractor(nn.Module):
         self,
         embed_dim: int = 480,
         patch_size: tuple[int, int, int] = (8, 8, 8),
+        skip_channels: tuple[int, ...] = (32, 64, 128),
     ) -> None:
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.patch_size = _as_3tuple(patch_size)
+        self.skip_channels = tuple(int(c) for c in skip_channels)
         self.frozen = True
-        self.proj = nn.Conv3d(1, self.embed_dim, kernel_size=self.patch_size, stride=self.patch_size)
-        for p in self.proj.parameters():
+        c0, c1, c2 = self.skip_channels
+        self.stage0 = nn.Conv3d(1, c0, kernel_size=3, stride=1, padding=1)
+        self.stage1 = nn.Conv3d(c0, c1, kernel_size=2, stride=2)
+        self.stage2 = nn.Conv3d(c1, c2, kernel_size=2, stride=2)
+        self.stage3 = nn.Conv3d(c2, self.embed_dim, kernel_size=2, stride=2)
+        for p in self.parameters():
             p.requires_grad_(False)
+
+    def forward_multiscale(
+        self,
+        ct_normalized: torch.Tensor,
+        *,
+        already_normalized: bool = True,
+    ) -> dict[str, Any]:
+        if ct_normalized.ndim != 5 or ct_normalized.shape[1] != 1:
+            raise ValueError(f"Expected (B, 1, D, H, W) input, got {tuple(ct_normalized.shape)}")
+        x = ct_normalized if already_normalized else robust_normalize_ct_3d(ct_normalized)
+        with torch.no_grad():
+            inp = x.to(dtype=self.stage0.weight.dtype, device=self.stage0.weight.device)
+            s0 = self.stage0(inp)
+            s1 = self.stage1(s0)
+            s2 = self.stage2(s1)
+            tokens = self.stage3(s2)
+        return {"tokens": tokens, "skips": [s0, s1, s2]}
 
     def forward(
         self,
@@ -236,8 +302,4 @@ class DummyDinoExtractor(nn.Module):
         *,
         already_normalized: bool = True,
     ) -> torch.Tensor:
-        if ct_normalized.ndim != 5 or ct_normalized.shape[1] != 1:
-            raise ValueError(f"Expected (B, 1, D, H, W) input, got {tuple(ct_normalized.shape)}")
-        x = ct_normalized if already_normalized else robust_normalize_ct_3d(ct_normalized)
-        with torch.no_grad():
-            return self.proj(x.to(dtype=self.proj.weight.dtype, device=self.proj.weight.device))
+        return self.forward_multiscale(ct_normalized, already_normalized=already_normalized)["tokens"]

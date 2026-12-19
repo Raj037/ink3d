@@ -1,4 +1,4 @@
-"""Leave-One-Scroll-Out shootout evaluator (M1 stos vs M2 DINO probe vs M3 ResUNet vs M4 RectoDINO-3D)."""
+"""Leave-One-Scroll-Out shootout evaluator (M1 stos vs M2-M5b with TTA and air-FP metrics)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .losses import (
     LABEL_VERSO,
     LABEL_VERSO_FIBRE,
 )
-from .train import build_ink_model
+from .train import apply_3d_spatial_aug, build_ink_model, mine_conservative_air_mask
 
 # Okabe-Ito colorblind-safe palette
 PALETTE = {
@@ -30,6 +30,8 @@ PALETTE = {
     "M2_dino_probe": "#E69F00",
     "M3_resunet": "#56B4E9",
     "M4_rectodino": "#009E73",
+    "M5_rectodino_v2": "#D55E00",
+    "M5b_rectodino_v2_ft": "#CC79A7",
 }
 
 
@@ -80,10 +82,7 @@ def compute_neighbor_bleed_ratio(
     offsets: tuple[int, ...] = (6, 8, 10),
     smooth_sigma: float = 1.5,
 ) -> float:
-    """Measure probability bleed onto neighboring sheets ±offset voxels along local CT normal.
-
-    Lower ratio indicates sharper single-sheet localization.
-    """
+    """Measure probability bleed onto neighboring sheets ±offset voxels along local CT normal."""
     ink_coords = np.argwhere(label_map == LABEL_INK)
     if len(ink_coords) == 0:
         return float("nan")
@@ -131,6 +130,14 @@ def compute_neighbor_bleed_ratio(
     return float(np.mean(np.concatenate(neigh_vals)) / denom)
 
 
+def compute_air_fp_rate(ct_raw: np.ndarray, prob: np.ndarray, label_map: np.ndarray) -> float:
+    """Mean predicted ink probability inside conservative dark empty air-cavity voxels."""
+    mask = mine_conservative_air_mask(ct_raw, label_map)
+    if not bool(mask.any()):
+        return float("nan")
+    return float(np.mean(prob[mask]))
+
+
 def _load_stos_m1(ckpt_path: Path, villa_dir: Path, device: torch.device):
     ves_src = villa_dir.expanduser().resolve() / "vesuvius" / "src"
     if not ves_src.is_dir():
@@ -174,48 +181,97 @@ def _predict_stos_m1(
     return torch.sigmoid(up[0, 0]).cpu().numpy().astype(np.float32)
 
 
-def _load_ink3d_ckpt(ckpt_path: Path, device: torch.device) -> tuple[str, nn.Module]:
+def _load_ink3d_ckpt(ckpt_path: Path, device: torch.device) -> tuple[str, torch.nn.Module, dict[str, torch.Tensor] | None]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model_type = str(ckpt["model_type"])
     dino_dim = int(ckpt.get("dino_dim", 480))
+    skip_ch = tuple(int(c) for c in ckpt.get("dino_skip_channels", [32, 64, 128]))
     widths = tuple(int(w) for w in ckpt.get("widths", [24, 48, 96, 160]))
-    model = build_ink_model(model_type, dino_dim=dino_dim, widths=widths)  # type: ignore[arg-type]
+    dropout_p = float(ckpt.get("dropout_p", 0.0))
+    model = build_ink_model(
+        model_type,
+        dino_dim=dino_dim,
+        dino_skip_channels=skip_ch,
+        widths=widths,  # type: ignore[arg-type]
+        dropout_p=dropout_p,
+    )
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     model.to(device).eval()
-    return model_type, model
+    dino_sd = ckpt.get("dino_unfrozen_state_dict")
+    return model_type, model, dino_sd
+
+
+@torch.no_grad()
+def _predict_ink3d_single(
+    model_type: str,
+    model: torch.nn.Module,
+    ct_raw: np.ndarray,
+    radial_zyx: np.ndarray | None,
+    *,
+    dino_extractor: torch.nn.Module | None,
+    device: torch.device,
+) -> np.ndarray:
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    ct_norm = (
+        robust_normalize_ct_3d(torch.from_numpy(ct_raw.astype(np.float32)))
+        .unsqueeze(0)
+        .unsqueeze(0)
+        .to(device)
+    )
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        if model_type == "m3_resunet":
+            out = model(ct_norm)
+        else:
+            if dino_extractor is None:
+                raise ValueError(f"{model_type} requires a dino_extractor")
+            rad_t = None
+            if radial_zyx is not None:
+                rad_t = torch.from_numpy(radial_zyx.astype(np.float32)).unsqueeze(0).to(device)
+            if model_type == "m5_rectodino_v2":
+                ms = dino_extractor.forward_multiscale(ct_norm, already_normalized=True)
+                out = model(ct_norm, dino_tokens=ms["tokens"], dino_skips=ms["skips"], radial_zyx=rad_t)
+            else:
+                tokens = dino_extractor(ct_norm, already_normalized=True)
+                if model_type == "m2_dino_probe":
+                    out = {"ink_logits": model(tokens, target_shape_dhw=tuple(int(v) for v in ct_raw.shape))}
+                elif model_type == "m4_rectodino":
+                    out = model(ct_norm, dino_tokens=tokens, radial_zyx=rad_t)
+                else:
+                    raise ValueError(f"Unsupported model_type: {model_type}")
+    return torch.sigmoid(out["ink_logits"][0, 0].float()).cpu().numpy().astype(np.float32)
 
 
 @torch.no_grad()
 def _predict_ink3d(
     model_type: str,
-    model: nn.Module,
+    model: torch.nn.Module,
     ct_raw: np.ndarray,
     radial_zyx: np.ndarray | None,
     *,
-    dino_extractor: nn.Module | None,
+    dino_extractor: torch.nn.Module | None,
     device: torch.device,
+    tta: bool = False,
 ) -> np.ndarray:
-    ct_norm = robust_normalize_ct_3d(torch.from_numpy(ct_raw.astype(np.float32))).unsqueeze(0).unsqueeze(0).to(device)
-    if model_type == "m3_resunet":
-        out = model(ct_norm)
-    else:
-        if dino_extractor is None:
-            raise ValueError(f"{model_type} requires a dino_extractor")
-        tokens = dino_extractor(ct_norm, already_normalized=True)
-        if model_type == "m2_dino_probe":
-            out = {"ink_logits": model(tokens, target_shape_dhw=tuple(int(v) for v in ct_raw.shape))}
-        elif model_type == "m4_rectodino":
-            rad_t = None
-            if radial_zyx is not None:
-                rad_t = torch.from_numpy(radial_zyx.astype(np.float32)).unsqueeze(0).to(device)
-            out = model(ct_norm, dino_tokens=tokens, radial_zyx=rad_t)
-        else:
-            raise ValueError(f"Unsupported model_type: {model_type}")
-    return torch.sigmoid(out["ink_logits"][0, 0].float()).cpu().numpy().astype(np.float32)
+    if not tta:
+        return _predict_ink3d_single(
+            model_type, model, ct_raw, radial_zyx, dino_extractor=dino_extractor, device=device
+        )
+
+    dummy_lbl = np.zeros(ct_raw.shape, dtype=np.int8)
+    acc = np.zeros(ct_raw.shape, dtype=np.float32)
+    for k_rot in range(4):
+        ct_r, _, rad_r = apply_3d_spatial_aug(
+            ct_raw, dummy_lbl, radial_zyx, k_rot=k_rot, flip_z=False, flip_y=False, flip_x=False
+        )
+        prob_r = _predict_ink3d_single(
+            model_type, model, ct_r, rad_r, dino_extractor=dino_extractor, device=device
+        )
+        acc += np.ascontiguousarray(np.rot90(prob_r, k=(4 - k_rot) % 4, axes=(1, 2)))
+    return acc * 0.25
 
 
 def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
-    """Render 220-DPI publication-grade grouped bar chart with zero text overlap."""
+    """Render 220-DPI publication-grade 2x2 grouped bar chart with zero text overlap."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -229,15 +285,18 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
     metrics = [
         ("roc_auc", "ROC-AUC (higher better)", 1.32),
         ("pr_auc", "PR-AUC (higher better)", 1.32),
-        ("neighbor_bleed_ratio", "Neighbor-Sheet Bleed Ratio\n(lower better)", 1.38),
+        ("neighbor_bleed_ratio", "Neighbor-Sheet Bleed Ratio (lower better)", 1.35),
+        ("air_fp_rate", "Air-Cavity FP Rate (lower better)", 1.35),
     ]
 
-    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.6), dpi=220)
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.2), dpi=220)
+    flat_axes = axes.ravel()
     x = np.arange(len(scrolls))
-    width = min(0.78 / max(1, len(models)), 0.22)
+    width = min(0.80 / max(1, len(models)), 0.19)
+    val_fs = 6.2 if len(models) >= 5 else 7.0
 
-    for ax, (mkey, title, head_mult) in zip(axes, metrics):
-        max_val = 0.1
+    for ax, (mkey, title, head_mult) in zip(flat_axes, metrics):
+        max_val = 0.05
         for mi, mname in enumerate(models):
             vals = []
             for sc in scrolls:
@@ -251,10 +310,10 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
             bars = ax.bar(
                 x + offset,
                 vals,
-                width=width * 0.92,
+                width=width * 0.90,
                 color=PALETTE.get(mname, "#444444"),
                 edgecolor="white",
-                linewidth=0.6,
+                linewidth=0.5,
                 label=mname.replace("_", " "),
             )
             for b, v in zip(bars, vals):
@@ -265,35 +324,35 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
                         f"{v:.2f}",
                         ha="center",
                         va="bottom",
-                        fontsize=7,
+                        fontsize=val_fs,
                         color="#222222",
                     )
         ax.set_title(title, fontsize=10.5, fontweight="bold", pad=10)
         ax.set_xticks(x)
-        ax.set_xticklabels(scrolls, fontsize=8.5, rotation=12, ha="right")
+        ax.set_xticklabels(scrolls, fontsize=9.0)
         ax.set_ylim(0.0, max_val * head_mult)
         ax.grid(axis="y", linestyle="--", alpha=0.35, linewidth=0.6)
         ax.set_axisbelow(True)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
-    handles, labels = axes[0].get_legend_handles_labels()
+    handles, labels = flat_axes[0].get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.01),
-        ncol=min(4, len(models)),
+        bbox_to_anchor=(0.5, 0.965),
+        ncol=min(3, len(models)) if len(models) > 4 else min(4, len(models)),
         frameon=False,
         fontsize=9,
     )
     fig.suptitle(
         "Leave-One-Scroll-Out Shootout on Unseen Native 8.64-9.36 um Scrolls",
-        fontsize=12,
+        fontsize=12.5,
         fontweight="bold",
-        y=1.08,
+        y=0.995,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.tight_layout(rect=[0, 0, 1, 0.91])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, bbox_inches="tight", facecolor="white")
     plt.close(fig)
@@ -313,7 +372,7 @@ def plot_qualitative_overlays(
         return
     nrows = len(examples)
     ncols = 1 + len(model_names)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(3.0 * ncols, 3.1 * nrows), dpi=220, squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 3.0 * nrows), dpi=220, squeeze=False)
 
     for r, ex in enumerate(examples):
         ct_sl = ex["ct_slice"]
@@ -335,7 +394,7 @@ def plot_qualitative_overlays(
             ax.imshow(ct_sl, cmap="gray", origin="upper")
             pred_sl = ex["preds"][mname]
             ax.imshow(pred_sl, cmap="magma", vmin=0.0, vmax=1.0, alpha=0.55, origin="upper")
-            ax.set_title(mname.replace("_", " "), fontsize=8.5, fontweight="bold")
+            ax.set_title(mname.replace("_", " "), fontsize=8.2, fontweight="bold")
             ax.set_xticks([])
             ax.set_yticks([])
 
@@ -349,8 +408,8 @@ def write_markdown_table(summary: dict[str, Any], out_path: Path) -> None:
     lines = [
         "# Leave-One-Scroll-Out Shootout Results",
         "",
-        "| Model | Overall ROC-AUC | Overall PR-AUC | Overall Bleed Ratio | Per-Scroll ROC-AUC |",
-        "|---|---:|---:|---:|---|",
+        "| Model | Overall ROC-AUC | Overall PR-AUC | Bleed Ratio | Air FP Rate | Per-Scroll ROC-AUC |",
+        "|---|---:|---:|---:|---:|---|",
     ]
     for mname, info in summary["models"].items():
         ov = info["overall"]
@@ -361,7 +420,8 @@ def write_markdown_table(summary: dict[str, Any], out_path: Path) -> None:
         roc = f"{ov['roc_auc']:.4f}" if math.isfinite(ov["roc_auc"]) else "nan"
         pr = f"{ov['pr_auc']:.4f}" if math.isfinite(ov["pr_auc"]) else "nan"
         bl = f"{ov['neighbor_bleed_ratio']:.4f}" if math.isfinite(ov["neighbor_bleed_ratio"]) else "nan"
-        lines.append(f"| `{mname}` | {roc} | {pr} | {bl} | {per} |")
+        afp = f"{ov['air_fp_rate']:.4f}" if math.isfinite(ov.get("air_fp_rate", float("nan"))) else "nan"
+        lines.append(f"| `{mname}` | {roc} | {pr} | {bl} | {afp} | {per} |")
     out_path.write_text("\n".join(lines) + "\n")
 
 
@@ -373,9 +433,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--m2-ckpt", type=Path, default=None)
     parser.add_argument("--m3-ckpt", type=Path, default=None)
     parser.add_argument("--m4-ckpt", type=Path, default=None)
+    parser.add_argument("--m5-ckpt", type=Path, default=None)
+    parser.add_argument("--m5b-ckpt", type=Path, default=None)
     parser.add_argument("--villa-dir", type=Path, default=None)
     parser.add_argument("--dino-ckpt", type=Path, default=None)
     parser.add_argument("--dummy-dino", action="store_true")
+    parser.add_argument("--tta", action="store_true", help="4-fold YX rot90 test-time augmentation")
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args(argv)
 
@@ -392,86 +455,119 @@ def main(argv: list[str] | None = None) -> None:
     if not val_records:
         raise ValueError("No val_unseen crops found in manifest.json")
 
-    models_to_run: dict[str, tuple[str, Any]] = {}
+    models_to_run: dict[str, tuple[str, Any, dict[str, torch.Tensor] | None]] = {}
     need_dino = False
     if args.m1_stos_ckpt and args.villa_dir:
-        models_to_run["M1_stos_zero_shot"] = ("m1", _load_stos_m1(args.m1_stos_ckpt, args.villa_dir, device))
-    if args.m2_ckpt:
-        models_to_run["M2_dino_probe"] = _load_ink3d_ckpt(args.m2_ckpt, device)
-        need_dino = True
-    if args.m3_ckpt:
-        models_to_run["M3_resunet"] = _load_ink3d_ckpt(args.m3_ckpt, device)
-    if args.m4_ckpt:
-        models_to_run["M4_rectodino"] = _load_ink3d_ckpt(args.m4_ckpt, device)
-        need_dino = True
+        models_to_run["M1_stos_zero_shot"] = ("m1", _load_stos_m1(args.m1_stos_ckpt, args.villa_dir, device), None)
+    for key, ckpt_path in [
+        ("M2_dino_probe", args.m2_ckpt),
+        ("M3_resunet", args.m3_ckpt),
+        ("M4_rectodino", args.m4_ckpt),
+        ("M5_rectodino_v2", args.m5_ckpt),
+        ("M5b_rectodino_v2_ft", args.m5b_ckpt),
+    ]:
+        if ckpt_path is not None:
+            mtype, mobj, dino_sd = _load_ink3d_ckpt(ckpt_path, device)
+            models_to_run[key] = (mtype, mobj, dino_sd)
+            if mtype != "m3_resunet":
+                need_dino = True
 
     if not models_to_run:
         raise ValueError("No model checkpoints provided for evaluation.")
 
     dino_extractor = None
+    base_dino_snapshot: dict[str, torch.Tensor] = {}
     if need_dino:
         if args.dummy_dino:
             dino_extractor = DummyDinoExtractor(embed_dim=480).to(device).eval()
         else:
             if args.villa_dir is None or args.dino_ckpt is None:
-                raise ValueError("--villa-dir and --dino-ckpt are required for M2/M4 eval")
+                raise ValueError("--villa-dir and --dino-ckpt are required for M2/M4/M5 eval")
             dino_extractor = DinoVolFeatureExtractor(args.dino_ckpt, args.villa_dir, frozen=True, device=device)
 
     stats: dict[str, dict[str, Any]] = {
-        m: {"y": [], "s": [], "bleed": [], "by_scroll": {}} for m in models_to_run
+        m: {"y": [], "s": [], "bleed": [], "air_fp": [], "by_scroll": {}} for m in models_to_run
     }
     examples_by_scroll: dict[str, dict[str, Any]] = {}
 
-    for rec in val_records:
-        scroll = rec["scroll"]
-        with np.load(args.cache_dir / rec["path"]) as data:
-            ct_raw = data["ct"]
-            lbl = data["label_map"]
-            rad = data["radial_zyx"] if "radial_zyx" in data.files else None
+    # Evaluate model-by-model so fine-tuned DINOVOL weights apply cleanly without cross-leakage.
+    for mname, (mtype, mobj, dino_sd) in models_to_run.items():
+        if dino_extractor is not None and hasattr(dino_extractor, "backbone"):
+            bb = dino_extractor.backbone
+            if dino_sd:
+                for k in dino_sd:
+                    if k not in base_dino_snapshot and k in bb.state_dict():
+                        base_dino_snapshot[k] = bb.state_dict()[k].detach().cpu().clone()
+                bb.load_state_dict(dino_sd, strict=False)
+            elif base_dino_snapshot:
+                bb.load_state_dict(base_dino_snapshot, strict=False)
 
-        pos = lbl == LABEL_INK
-        neg = (lbl == LABEL_NO_INK) | (lbl == LABEL_VERSO) | (lbl == LABEL_VERSO_FIBRE) | (lbl == LABEL_AIR)
-        mask = pos | neg
-        y_crop = pos[mask].astype(np.int8)
+        for rec in val_records:
+            scroll = rec["scroll"]
+            with np.load(args.cache_dir / rec["path"]) as data:
+                ct_raw = data["ct"]
+                lbl = data["label_map"]
+                rad = data["radial_zyx"] if "radial_zyx" in data.files else None
 
-        preds_this_crop: dict[str, np.ndarray] = {}
-        for mname, (mtype, mobj) in models_to_run.items():
+            pos = lbl == LABEL_INK
+            neg = (lbl == LABEL_NO_INK) | (lbl == LABEL_VERSO) | (lbl == LABEL_VERSO_FIBRE) | (lbl == LABEL_AIR)
+            mask = pos | neg
+            y_crop = pos[mask].astype(np.int8)
+
             if mtype == "m1":
                 prob = _predict_stos_m1(mobj, ct_raw, float(rec["voxel_size_um"]), device)
             else:
-                prob = _predict_ink3d(mtype, mobj, ct_raw, rad, dino_extractor=dino_extractor, device=device)
-            preds_this_crop[mname] = prob
+                prob = _predict_ink3d(
+                    mtype,
+                    mobj,
+                    ct_raw,
+                    rad,
+                    dino_extractor=dino_extractor,
+                    device=device,
+                    tta=bool(args.tta),
+                )
 
             s_crop = prob[mask].astype(np.float32)
             bleed = compute_neighbor_bleed_ratio(ct_raw, prob, lbl)
+            air_fp = compute_air_fp_rate(ct_raw, prob, lbl)
             st = stats[mname]
             st["y"].append(y_crop)
             st["s"].append(s_crop)
             if math.isfinite(bleed):
                 st["bleed"].append(bleed)
-            sc_st = st["by_scroll"].setdefault(scroll, {"y": [], "s": [], "bleed": []})
+            if math.isfinite(air_fp):
+                st["air_fp"].append(air_fp)
+            sc_st = st["by_scroll"].setdefault(scroll, {"y": [], "s": [], "bleed": [], "air_fp": []})
             sc_st["y"].append(y_crop)
             sc_st["s"].append(s_crop)
             if math.isfinite(bleed):
                 sc_st["bleed"].append(bleed)
+            if math.isfinite(air_fp):
+                sc_st["air_fp"].append(air_fp)
 
-        # Keep the slice with the most ink voxels per unseen scroll for qualitative overlays
-        ink_per_z = pos.sum(axis=(1, 2))
-        best_z = int(np.argmax(ink_per_z))
-        if int(ink_per_z[best_z]) > 0:
-            prev = examples_by_scroll.get(scroll)
-            if prev is None or int(ink_per_z[best_z]) > prev["n_ink"]:
-                examples_by_scroll[scroll] = {
-                    "scroll": scroll,
-                    "z_local": best_z,
-                    "n_ink": int(ink_per_z[best_z]),
-                    "ct_slice": ct_raw[best_z].copy(),
-                    "ink_yx": np.argwhere(pos[best_z]),
-                    "neg_yx": np.argwhere(neg[best_z]),
-                    "preds": {m: p[best_z].copy() for m, p in preds_this_crop.items()},
-                }
+            ink_per_z = pos.sum(axis=(1, 2))
+            best_z = int(np.argmax(ink_per_z))
+            if int(ink_per_z[best_z]) > 0:
+                prev = examples_by_scroll.get(scroll)
+                if prev is None or int(ink_per_z[best_z]) > prev["n_ink"]:
+                    examples_by_scroll[scroll] = {
+                        "scroll": scroll,
+                        "z_local": best_z,
+                        "path": rec["path"],
+                        "n_ink": int(ink_per_z[best_z]),
+                        "ct_slice": ct_raw[best_z].copy(),
+                        "ink_yx": np.argwhere(pos[best_z]),
+                        "neg_yx": np.argwhere(neg[best_z]),
+                        "preds": {},
+                    }
+                if examples_by_scroll[scroll]["path"] == rec["path"]:
+                    examples_by_scroll[scroll]["preds"][mname] = prob[best_z].copy()
 
-    summary: dict[str, Any] = {"n_val_crops": len(val_records), "models": {}}
+        # Restore base DINOVOL weights after finishing this model
+        if dino_extractor is not None and hasattr(dino_extractor, "backbone") and base_dino_snapshot:
+            dino_extractor.backbone.load_state_dict(base_dino_snapshot, strict=False)
+
+    summary: dict[str, Any] = {"n_val_crops": len(val_records), "tta": bool(args.tta), "models": {}}
     for mname, st in stats.items():
         y_all = np.concatenate(st["y"]) if st["y"] else np.zeros((0,), dtype=np.int8)
         s_all = np.concatenate(st["s"]) if st["s"] else np.zeros((0,), dtype=np.float32)
@@ -483,6 +579,7 @@ def main(argv: list[str] | None = None) -> None:
                 "roc_auc": compute_roc_auc(ys, ss),
                 "pr_auc": compute_pr_auc(ys, ss),
                 "neighbor_bleed_ratio": float(np.mean(sc_st["bleed"])) if sc_st["bleed"] else float("nan"),
+                "air_fp_rate": float(np.mean(sc_st["air_fp"])) if sc_st["air_fp"] else float("nan"),
                 "n_pos": int((ys == 1).sum()),
                 "n_neg": int((ys == 0).sum()),
             }
@@ -491,6 +588,7 @@ def main(argv: list[str] | None = None) -> None:
                 "roc_auc": compute_roc_auc(y_all, s_all),
                 "pr_auc": compute_pr_auc(y_all, s_all),
                 "neighbor_bleed_ratio": float(np.mean(st["bleed"])) if st["bleed"] else float("nan"),
+                "air_fp_rate": float(np.mean(st["air_fp"])) if st["air_fp"] else float("nan"),
                 "n_pos": int((y_all == 1).sum()),
                 "n_neg": int((y_all == 0).sum()),
             },
@@ -502,7 +600,9 @@ def main(argv: list[str] | None = None) -> None:
     plot_shootout_metrics(summary, args.out_dir / "shootout_metrics.png")
     if examples_by_scroll:
         ordered_ex = [examples_by_scroll[k] for k in sorted(examples_by_scroll)]
-        plot_qualitative_overlays(ordered_ex, list(models_to_run.keys()), args.out_dir / "shootout_qualitative_overlays.png")
+        plot_qualitative_overlays(
+            ordered_ex, list(models_to_run.keys()), args.out_dir / "shootout_qualitative_overlays.png"
+        )
     print(json.dumps(summary, indent=2), flush=True)
 
 
