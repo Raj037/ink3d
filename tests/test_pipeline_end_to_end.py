@@ -474,6 +474,8 @@ def test_phase3_rectodino_v2_loss_air_mining_and_cli(tmp_path: Path) -> None:
     ev_summary = json.loads((eval_dir / "shootout_summary.json").read_text())
     assert ev_summary["tta"] is True
     assert "air_fp_rate" in ev_summary["models"]["M5_rectodino_v2"]["overall"]
+    assert "M5_M5b_ensemble" in ev_summary["models"]
+    assert "air_fp_rate" in ev_summary["models"]["M5_M5b_ensemble"]["overall"]
 
     # Tangential slab extractor & infer CLI --tta --tangential-preview-png
     zz = np.arange(32, dtype=np.float32)[:, None, None]
@@ -552,4 +554,26 @@ def test_phase3_rectodino_v2_loss_air_mining_and_cli(tmp_path: Path) -> None:
     }
     plot_shootout_metrics(demo_v3, plot_dir / "layout_check_metrics_v3.png")
     save_tangential_preview_png(sheet_ct, sheet_pr, plot_dir / "layout_check_tangential.png", "Demo Sheet (9.362 um)")
+
+    demo_rel = {"models": dict(demo_v3["models"])}
+    demo_rel["models"]["M5_M5b_ensemble"] = {
+        "overall": {"roc_auc": 0.91, "pr_auc": 0.76, "neighbor_bleed_ratio": 0.54, "air_fp_rate": 0.02},
+        "per_scroll": {
+            "PHerc0009B": {"roc_auc": 0.93, "pr_auc": 0.81, "neighbor_bleed_ratio": 0.50, "air_fp_rate": 0.01},
+            "PHerc0814": {"roc_auc": 0.89, "pr_auc": 0.72, "neighbor_bleed_ratio": 0.58, "air_fp_rate": 0.02},
+        },
+    }
+    plot_shootout_metrics(demo_rel, plot_dir / "layout_check_metrics_release.png")
+    demo_ov = [
+        {
+            "scroll": sc,
+            "z_local": 16,
+            "ct_slice": rng.integers(30, 220, size=(32, 32), dtype=np.uint8),
+            "ink_yx": np.array([[10, 12], [11, 12], [12, 12]]),
+            "neg_yx": np.array([[22, 12], [23, 12]]),
+            "preds": {m: rng.random((32, 32)).astype(np.float32) for m in demo_rel["models"]},
+        }
+        for sc in ["PHerc0009B", "PHerc0814"]
+    ]
+    plot_qualitative_overlays(demo_ov, list(demo_rel["models"].keys()), plot_dir / "layout_check_overlays_release.png")
 

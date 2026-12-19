@@ -32,6 +32,7 @@ PALETTE = {
     "M4_rectodino": "#009E73",
     "M5_rectodino_v2": "#D55E00",
     "M5b_rectodino_v2_ft": "#CC79A7",
+    "M5_M5b_ensemble": "#0072B2",
 }
 
 
@@ -292,8 +293,8 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.2), dpi=220)
     flat_axes = axes.ravel()
     x = np.arange(len(scrolls))
-    width = min(0.80 / max(1, len(models)), 0.19)
-    val_fs = 6.2 if len(models) >= 5 else 7.0
+    width = min(0.84 / max(1, len(models)), 0.19)
+    val_fs = 5.6 if len(models) >= 7 else (6.2 if len(models) >= 5 else 7.0)
 
     for ax, (mkey, title, head_mult) in zip(flat_axes, metrics):
         max_val = 0.05
@@ -342,7 +343,7 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
         labels,
         loc="upper center",
         bbox_to_anchor=(0.5, 0.965),
-        ncol=min(3, len(models)) if len(models) > 4 else min(4, len(models)),
+        ncol=4 if len(models) >= 7 else (min(3, len(models)) if len(models) > 4 else min(4, len(models))),
         frameon=False,
         fontsize=9,
     )
@@ -372,7 +373,7 @@ def plot_qualitative_overlays(
         return
     nrows = len(examples)
     ncols = 1 + len(model_names)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 3.0 * nrows), dpi=220, squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 3.3 * nrows), dpi=220, squeeze=False)
 
     for r, ex in enumerate(examples):
         ct_sl = ex["ct_slice"]
@@ -398,7 +399,7 @@ def plot_qualitative_overlays(
             ax.set_xticks([])
             ax.set_yticks([])
 
-    fig.tight_layout()
+    fig.tight_layout(h_pad=1.6, w_pad=0.6)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, bbox_inches="tight", facecolor="white")
     plt.close(fig)
@@ -485,10 +486,61 @@ def main(argv: list[str] | None = None) -> None:
                 raise ValueError("--villa-dir and --dino-ckpt are required for M2/M4/M5 eval")
             dino_extractor = DinoVolFeatureExtractor(args.dino_ckpt, args.villa_dir, frozen=True, device=device)
 
+    has_ensemble = ("M5_rectodino_v2" in models_to_run) and ("M5b_rectodino_v2_ft" in models_to_run)
+    all_stat_names = list(models_to_run.keys()) + (["M5_M5b_ensemble"] if has_ensemble else [])
     stats: dict[str, dict[str, Any]] = {
-        m: {"y": [], "s": [], "bleed": [], "air_fp": [], "by_scroll": {}} for m in models_to_run
+        m: {"y": [], "s": [], "bleed": [], "air_fp": [], "by_scroll": {}} for m in all_stat_names
     }
+    m5_probs_by_path: dict[str, np.ndarray] = {}
     examples_by_scroll: dict[str, dict[str, Any]] = {}
+
+    def _record_metrics(
+        target_name: str,
+        scroll_name: str,
+        rec_path: str,
+        ct_arr: np.ndarray,
+        lbl_arr: np.ndarray,
+        prob_arr: np.ndarray,
+        pos_mask: np.ndarray,
+        neg_mask: np.ndarray,
+        y_vals: np.ndarray,
+        eval_mask: np.ndarray,
+    ) -> None:
+        s_crop = prob_arr[eval_mask].astype(np.float32)
+        bleed = compute_neighbor_bleed_ratio(ct_arr, prob_arr, lbl_arr)
+        air_fp = compute_air_fp_rate(ct_arr, prob_arr, lbl_arr)
+        st = stats[target_name]
+        st["y"].append(y_vals)
+        st["s"].append(s_crop)
+        if math.isfinite(bleed):
+            st["bleed"].append(bleed)
+        if math.isfinite(air_fp):
+            st["air_fp"].append(air_fp)
+        sc_st = st["by_scroll"].setdefault(scroll_name, {"y": [], "s": [], "bleed": [], "air_fp": []})
+        sc_st["y"].append(y_vals)
+        sc_st["s"].append(s_crop)
+        if math.isfinite(bleed):
+            sc_st["bleed"].append(bleed)
+        if math.isfinite(air_fp):
+            sc_st["air_fp"].append(air_fp)
+
+        ink_per_z = pos_mask.sum(axis=(1, 2))
+        best_z = int(np.argmax(ink_per_z))
+        if int(ink_per_z[best_z]) > 0:
+            prev = examples_by_scroll.get(scroll_name)
+            if prev is None or int(ink_per_z[best_z]) > prev["n_ink"]:
+                examples_by_scroll[scroll_name] = {
+                    "scroll": scroll_name,
+                    "z_local": best_z,
+                    "path": rec_path,
+                    "n_ink": int(ink_per_z[best_z]),
+                    "ct_slice": ct_arr[best_z].copy(),
+                    "ink_yx": np.argwhere(pos_mask[best_z]),
+                    "neg_yx": np.argwhere(neg_mask[best_z]),
+                    "preds": {},
+                }
+            if examples_by_scroll[scroll_name]["path"] == rec_path:
+                examples_by_scroll[scroll_name]["preds"][target_name] = prob_arr[best_z].copy()
 
     # Evaluate model-by-model so fine-tuned DINOVOL weights apply cleanly without cross-leakage.
     for mname, (mtype, mobj, dino_sd) in models_to_run.items():
@@ -527,45 +579,20 @@ def main(argv: list[str] | None = None) -> None:
                     tta=bool(args.tta),
                 )
 
-            s_crop = prob[mask].astype(np.float32)
-            bleed = compute_neighbor_bleed_ratio(ct_raw, prob, lbl)
-            air_fp = compute_air_fp_rate(ct_raw, prob, lbl)
-            st = stats[mname]
-            st["y"].append(y_crop)
-            st["s"].append(s_crop)
-            if math.isfinite(bleed):
-                st["bleed"].append(bleed)
-            if math.isfinite(air_fp):
-                st["air_fp"].append(air_fp)
-            sc_st = st["by_scroll"].setdefault(scroll, {"y": [], "s": [], "bleed": [], "air_fp": []})
-            sc_st["y"].append(y_crop)
-            sc_st["s"].append(s_crop)
-            if math.isfinite(bleed):
-                sc_st["bleed"].append(bleed)
-            if math.isfinite(air_fp):
-                sc_st["air_fp"].append(air_fp)
+            _record_metrics(mname, scroll, rec["path"], ct_raw, lbl, prob, pos, neg, y_crop, mask)
 
-            ink_per_z = pos.sum(axis=(1, 2))
-            best_z = int(np.argmax(ink_per_z))
-            if int(ink_per_z[best_z]) > 0:
-                prev = examples_by_scroll.get(scroll)
-                if prev is None or int(ink_per_z[best_z]) > prev["n_ink"]:
-                    examples_by_scroll[scroll] = {
-                        "scroll": scroll,
-                        "z_local": best_z,
-                        "path": rec["path"],
-                        "n_ink": int(ink_per_z[best_z]),
-                        "ct_slice": ct_raw[best_z].copy(),
-                        "ink_yx": np.argwhere(pos[best_z]),
-                        "neg_yx": np.argwhere(neg[best_z]),
-                        "preds": {},
-                    }
-                if examples_by_scroll[scroll]["path"] == rec["path"]:
-                    examples_by_scroll[scroll]["preds"][mname] = prob[best_z].copy()
+            if has_ensemble and mname == "M5_rectodino_v2":
+                m5_probs_by_path[rec["path"]] = prob
+            elif has_ensemble and mname == "M5b_rectodino_v2_ft":
+                p5 = m5_probs_by_path.pop(rec["path"])
+                ens_prob = 0.5 * (p5 + prob)
+                _record_metrics("M5_M5b_ensemble", scroll, rec["path"], ct_raw, lbl, ens_prob, pos, neg, y_crop, mask)
 
         # Restore base DINOVOL weights after finishing this model
         if dino_extractor is not None and hasattr(dino_extractor, "backbone") and base_dino_snapshot:
             dino_extractor.backbone.load_state_dict(base_dino_snapshot, strict=False)
+
+    m5_probs_by_path.clear()
 
     summary: dict[str, Any] = {"n_val_crops": len(val_records), "tta": bool(args.tta), "models": {}}
     for mname, st in stats.items():
@@ -601,7 +628,7 @@ def main(argv: list[str] | None = None) -> None:
     if examples_by_scroll:
         ordered_ex = [examples_by_scroll[k] for k in sorted(examples_by_scroll)]
         plot_qualitative_overlays(
-            ordered_ex, list(models_to_run.keys()), args.out_dir / "shootout_qualitative_overlays.png"
+            ordered_ex, all_stat_names, args.out_dir / "shootout_qualitative_overlays.png"
         )
     print(json.dumps(summary, indent=2), flush=True)
 
