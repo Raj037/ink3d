@@ -2,13 +2,13 @@
 
 Rule-compliant, segmentation-free **3D ink detection** operating directly at native **8.64–9.36 µm** voxel resolution for the [Vesuvius Challenge](https://scrollprize.org/) **3D Ink Detection Prize** and **December 2026 Monthly Progress Prize**.
 
-On strict Leave-One-Scroll-Out evaluation across **78 completely unseen crops** (`PHerc0814` `9.362 µm / 113 keV` and `PHerc0009B` `8.640 µm / 116 keV`; `50,962` ink + `144,770` negative voxels), the **`RectoDINO-v2` ensemble (`M5_M5b_ensemble`)** achieves:
+On a fixed **4-scroll train / 2-unseen-scroll validation split** (**78 unseen crops** from `PHerc0814` `9.362 µm / 113 keV` and `PHerc0009B` `8.640 µm / 116 keV`; `50,962` ink + `144,770` negative voxels; also used for `best.pt` checkpoint selection), the **`RectoDINO-v2` ensemble (`M5_M5b_ensemble`)** achieves:
 
 - **+0.2336 ROC-AUC over official `stos-25.57m-linear-fs4`** (`0.8195` vs `0.5859` overall; **`0.8220` (`M5b`) / `0.8166` (ensemble) vs `0.4993` on `PHerc0814`**, matching 9 of 13 Grand Prize scans).
 - **2.7× lower Neighbor-Sheet Bleed Ratio on `PHerc0814`** (`0.5150` `M5b` / `0.5480` ensemble vs `1.5003` `stos`).
 - **3.0–3.8× lower Air-Cavity False Positive Rate than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0506` `stos`, and **7.5× lower** than Phase 2 `M4` `0.1008`).
 
-![Leave-One-Scroll-Out Shootout Metrics](docs/figures/shootout_metrics.png)
+![Unseen-Scroll Validation Shootout Metrics](docs/figures/shootout_metrics.png)
 
 ---
 
@@ -25,7 +25,7 @@ To bridge this cleanly with zero segmentation at inference time, `ink3d` warps p
 
 ---
 
-## 2. Benchmark Results (Strict Leave-One-Scroll-Out, No TTA)
+## 2. Benchmark Results (Fixed 4-Train / 2-Val Unseen-Scroll Split, No TTA)
 
 Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops, `16,677` ink / `49,579` negative; `PHerc0814`: `45` crops, `34,285` ink / `95,191` negative). Full machine-readable output: [`docs/results/shootout_summary.json`](docs/results/shootout_summary.json) and [`docs/results/shootout_table.md`](docs/results/shootout_table.md).
 
@@ -40,6 +40,12 @@ Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops
 | **`M5_M5b_ensemble`** *(50/50 blend)* | **0.8195** | 0.5577 | 0.8381 | 0.8166 | 0.6215 *(0.5480 on 0814)* | 0.0167 |
 
 ![Qualitative Overlays on Unseen Validation Scrolls](docs/figures/shootout_qualitative_overlays.png)
+
+### Evaluation Disclosures & Metric Fix
+
+> [!NOTE]
+> 1. **Fixed split & checkpoint selection:** Training used 4 non-GP scrolls (`PHerc0139`, `PHerc0500P2`, `PHerc1667`, `PHercParis4`) and evaluation used the remaining 2 non-GP scrolls (`PHerc0814`, `PHerc0009B`). Those 2 unseen validation scrolls also selected `best.pt` during training; this is not 6-fold leave-one-scroll-out cross-validation or a separate untouched third test split.
+> 2. **Average-Precision tie-order fix:** In the initial `v0.1.0` commit (`ac5be73`), `compute_pr_auc` did not collapse tied prediction scores before accumulating precision, so reordering equally scored examples could change PR-AUC. `src/ink3d/eval.py` now collapses tied thresholds (matching `sklearn.metrics.average_precision_score`) and is verified by tie-permutation unit tests. `compute_roc_auc`, `Bleed Ratio`, and `Air FP Rate` were unaffected (`compute_roc_auc` already averaged tied ranks). The PR-AUC column above records the archived `v0.1.0` run and has not yet been re-scored on the saved per-voxel predictions, so the exact effect of the tie fix on those archived PR-AUC values remains unmeasured.
 
 ### Key Empirical Findings
 

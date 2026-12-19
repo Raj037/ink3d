@@ -1,4 +1,4 @@
-"""Leave-One-Scroll-Out shootout evaluator (M1 stos vs M2-M5b with TTA and air-FP metrics)."""
+"""Unseen-scroll validation shootout evaluator (M1 stos vs M2-M5b with TTA and air-FP metrics)."""
 
 from __future__ import annotations
 
@@ -61,18 +61,26 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 
 def compute_pr_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Average Precision (step-wise PR-AUC)."""
-    y = np.asarray(y_true, dtype=np.int8)
-    s = np.asarray(y_score, dtype=np.float64)
+    """Tie-invariant step-wise Average Precision (PR-AUC) matching sklearn."""
+    y = np.asarray(y_true, dtype=np.int8).ravel()
+    s = np.asarray(y_score, dtype=np.float64).ravel()
+    ok = np.isfinite(s)
+    y = y[ok]
+    s = s[ok]
     n_pos = int((y == 1).sum())
-    if n_pos == 0 or len(y) == 0:
+    if n_pos == 0 or y.size == 0:
         return float("nan")
     order = np.argsort(-s, kind="mergesort")
-    y_sorted = (y[order] == 1).astype(np.float64)
-    tp = np.cumsum(y_sorted)
-    ranks = np.arange(1, len(y_sorted) + 1, dtype=np.float64)
-    precision = tp / ranks
-    return float((precision * y_sorted).sum() / n_pos)
+    s_sorted = s[order]
+    pos_sorted = (y[order] == 1).astype(np.float64)
+    distinct = np.r_[np.flatnonzero(np.diff(s_sorted) != 0), s_sorted.size - 1]
+    tps = np.cumsum(pos_sorted, dtype=np.float64)[distinct]
+    fps = (distinct + 1).astype(np.float64) - tps
+    prev_tps = np.r_[0.0, tps[:-1]]
+    recall = tps / float(n_pos)
+    prev_recall = prev_tps / float(n_pos)
+    precision = tps / np.maximum(tps + fps, 1.0)
+    return float(np.sum((recall - prev_recall) * precision))
 
 
 def compute_neighbor_bleed_ratio(
@@ -407,7 +415,7 @@ def plot_qualitative_overlays(
 
 def write_markdown_table(summary: dict[str, Any], out_path: Path) -> None:
     lines = [
-        "# Leave-One-Scroll-Out Shootout Results",
+        "# Unseen-Scroll Validation Shootout Results",
         "",
         "| Model | Overall ROC-AUC | Overall PR-AUC | Bleed Ratio | Air FP Rate | Per-Scroll ROC-AUC |",
         "|---|---:|---:|---:|---:|---|",

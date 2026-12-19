@@ -577,3 +577,22 @@ def test_phase3_rectodino_v2_loss_air_mining_and_cli(tmp_path: Path) -> None:
     ]
     plot_qualitative_overlays(demo_ov, list(demo_rel["models"].keys()), plot_dir / "layout_check_overlays_release.png")
 
+
+def test_pr_auc_and_roc_auc_tie_order_invariance() -> None:
+    # All-tied scores must return exact prevalence (0.5) regardless of ordering
+    y_a, s_all = np.array([1, 0, 1, 0]), np.array([0.5, 0.5, 0.5, 0.5])
+    y_b = np.array([0, 0, 1, 1])
+    assert abs(compute_pr_auc(y_a, s_all) - 0.5) < 1e-12
+    assert abs(compute_pr_auc(y_b, s_all) - 0.5) < 1e-12
+    assert abs(compute_roc_auc(y_a, s_all) - 0.5) < 1e-12
+    assert abs(compute_roc_auc(y_b, s_all) - 0.5) < 1e-12
+
+    # Partially tied scores: reordering tied examples cannot change AP or ROC-AUC
+    s_part = np.array([0.9, 0.5, 0.5, 0.1])
+    y_p1 = np.array([1, 0, 1, 0])
+    y_p2 = np.array([1, 1, 0, 0])
+    # Threshold 0.9: tp=1, fp=0, p=1.0, dr=0.5; threshold 0.5: tp=2, fp=1, p=2/3, dr=0.5 -> AP=5/6
+    assert abs(compute_pr_auc(y_p1, s_part) - (5.0 / 6.0)) < 1e-12
+    assert abs(compute_pr_auc(y_p2, s_part) - (5.0 / 6.0)) < 1e-12
+    assert abs(compute_roc_auc(y_p1, s_part) - compute_roc_auc(y_p2, s_part)) < 1e-12
+
