@@ -657,3 +657,75 @@ def test_infer_npz_respects_bbox_and_origin(tmp_path: Path) -> None:
         assert tuple(d["ink_prob"].shape) == (6, 7, 7)
         assert tuple(d["origin_zyx"].tolist()) == (2, 3, 4)
 
+
+def test_eval_batch_parity_and_crop_counts(tmp_path: Path) -> None:
+    from ink3d.eval import _predict_ink3d, _predict_ink3d_batch, main as eval_main
+    from ink3d.models import ResUNet3D
+
+    rng = np.random.default_rng(7)
+    ct_list = [rng.integers(20, 220, size=(16, 16, 16), dtype=np.uint8) for _ in range(3)]
+    rad_list: list[np.ndarray | None] = [None, None, None]
+
+    torch.manual_seed(11)
+    model = ResUNet3D(in_channels=1, widths=(8, 16, 24, 32)).eval()
+    device = torch.device("cpu")
+
+    for tta in (False, True):
+        singles = [
+            _predict_ink3d("m3_resunet", model, c, r, dino_extractor=None, device=device, tta=tta)
+            for c, r in zip(ct_list, rad_list)
+        ]
+        batched = _predict_ink3d_batch(
+            "m3_resunet", model, ct_list, rad_list, dino_extractor=None, device=device, tta=tta
+        )
+        assert len(batched) == len(singles)
+        for s_p, b_p in zip(singles, batched):
+            np.testing.assert_allclose(b_p, s_p, atol=1e-5)
+
+    # Verify eval.main writes n_bleed_crops & n_air_crops in shootout_summary.json
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    crops_meta = []
+    for idx, ct in enumerate(ct_list):
+        lbl = np.full(ct.shape, 255, dtype=np.uint8)
+        lbl[4:8, 4:8, 4:8] = 1
+        lbl[10:14, 10:14, 10:14] = 0
+        rel_name = f"crop_{idx}.npz"
+        np.savez_compressed(cache_dir / rel_name, ct=ct, label_map=lbl)
+        crops_meta.append(
+            {
+                "path": rel_name,
+                "split": "val_unseen",
+                "scroll": "PHerc0009B" if idx < 2 else "PHerc0814",
+                "voxel_size_um": 9.362,
+            }
+        )
+    (cache_dir / "manifest.json").write_text(json.dumps({"crops": crops_meta}))
+
+    ckpt_path = tmp_path / "m3_tiny.pt"
+    torch.save(
+        {
+            "model_type": "m3_resunet",
+            "model_state_dict": model.state_dict(),
+            "widths": [8, 16, 24, 32],
+            "dropout_p": 0.0,
+        },
+        ckpt_path,
+    )
+    out_dir = tmp_path / "eval_out"
+    eval_main(
+        [
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(out_dir),
+            "--m3-ckpt", str(ckpt_path),
+            "--batch-size", "2",
+            "--device", "cpu",
+        ]
+    )
+    summary = json.loads((out_dir / "shootout_summary.json").read_text())
+    ov = summary["models"]["M3_resunet"]["overall"]
+    assert ov["n_bleed_crops"] == 3
+    assert "n_air_crops" in ov
+    assert summary["models"]["M3_resunet"]["per_scroll"]["PHerc0009B"]["n_bleed_crops"] == 2
+    assert summary["models"]["M3_resunet"]["per_scroll"]["PHerc0814"]["n_bleed_crops"] == 1
+

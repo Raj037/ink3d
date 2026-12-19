@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -56,9 +57,12 @@ class VolumeTransform:
 
 
 def _parse_tps(raw: dict[str, Any], *, kernel: str = "-r") -> TPSResidual:
+    scale = float(raw["scale"])
+    if not (math.isfinite(scale) and scale > 0.0):
+        raise ValueError(f"TPS scale must be finite and > 0, got {raw['scale']!r}")
     return TPSResidual(
         centre=np.asarray(raw["centre"], dtype=np.float64),
-        scale=float(raw["scale"]),
+        scale=scale,
         control_points=np.asarray(raw["control_points"], dtype=np.float64),
         weights=np.asarray(raw["weights"], dtype=np.float64),
         affine=np.asarray(raw["affine"], dtype=np.float64),
@@ -70,7 +74,13 @@ def load_transform_json(source: str | Path | dict[str, Any]) -> VolumeTransform:
     """Load an affine (v1.0.0) or affine+TPS (v1.3.0) ``transform.json``."""
     raw = source if isinstance(source, dict) else json.loads(Path(source).read_text())
     mat = np.asarray(raw["transformation_matrix"], dtype=np.float64)
+    if not np.isfinite(mat).all():
+        raise ValueError("transformation_matrix contains non-finite values")
     if mat.shape == (4, 4):
+        if not np.allclose(mat[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
+            raise ValueError(
+                f"Expected homogeneous 4x4 bottom row [0, 0, 0, 1], got {mat[3].tolist()}"
+            )
         mat = mat[:3, :]
     if mat.shape != (3, 4):
         raise ValueError(f"Expected (3, 4) or (4, 4) transformation_matrix, got {mat.shape}")

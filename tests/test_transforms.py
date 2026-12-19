@@ -91,3 +91,42 @@ def test_inverse_without_inverse_tps_raises() -> None:
     tf = load_transform_json(raw)
     with pytest.raises(ValueError, match="inverse_tps"):
         warp_xyz([[1.0, 2.0, 3.0]], tf, use_inverse=True)
+
+
+def test_load_transform_rejects_bad_4x4_row_and_invalid_tps_scale() -> None:
+    import pytest
+
+    bad_4x4 = {
+        "schema_version": "1.0.0",
+        "fixed_volume": "fixed.zarr",
+        "transformation_matrix": [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.5, 1.0],
+        ],
+    }
+    with pytest.raises(ValueError, match="bottom row"):
+        load_transform_json(bad_4x4)
+
+    for bad_scale in (0.0, -2.0, float("nan"), float("inf")):
+        bad_tps = {
+            "schema_version": "1.3.0",
+            "fixed_volume": "fixed.zarr",
+            "transformation_matrix": [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            "deformation": {
+                "model": "thin-plate-spline",
+                "kernel": "-r",
+                "centre": [0.0, 0.0, 0.0],
+                "scale": bad_scale,
+                "control_points": [[0.0, 0.0, 0.0]],
+                "weights": [[0.0, 0.0, 0.0]],
+                "affine": [[0.0, 0.0, 0.0]] * 4,
+            },
+        }
+        with pytest.raises(ValueError, match="scale"):
+            load_transform_json(bad_tps)

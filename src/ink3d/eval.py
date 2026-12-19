@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -290,6 +291,80 @@ def _predict_ink3d(
     return acc * 0.25
 
 
+@torch.no_grad()
+def _predict_ink3d_batch(
+    model_type: str,
+    model: torch.nn.Module,
+    ct_list: list[np.ndarray],
+    rad_list: list[np.ndarray | None],
+    *,
+    dino_extractor: torch.nn.Module | None,
+    device: torch.device,
+    tta: bool = False,
+) -> list[np.ndarray]:
+    """Run batched GPU/CPU inference for homogeneous-shape crops (exact parity with _predict_ink3d)."""
+    if not ct_list:
+        return []
+    if len(ct_list) != len(rad_list):
+        raise ValueError("ct_list and rad_list must have equal length")
+
+    def _forward_batch(cts: list[np.ndarray], rads: list[np.ndarray | None]) -> np.ndarray:
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        ct_cpu = torch.stack(
+            [robust_normalize_ct_3d(torch.from_numpy(c.astype(np.float32))) for c in cts],
+            dim=0,
+        ).unsqueeze(1)
+        ct_norm = ct_cpu.to(device, non_blocking=(device.type == "cuda"))
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            if model_type == "m3_resunet":
+                out = model(ct_norm)
+            else:
+                if dino_extractor is None:
+                    raise ValueError(f"{model_type} requires a dino_extractor")
+                has_rad = all(r is not None for r in rads)
+                if any(r is not None for r in rads) and not has_rad:
+                    raise ValueError("Mixed radial_zyx presence inside a single inference batch")
+                rad_t = None
+                if has_rad:
+                    rad_cpu = torch.stack(
+                        [torch.from_numpy(r.astype(np.float32)) for r in rads if r is not None],
+                        dim=0,
+                    )
+                    rad_t = rad_cpu.to(device, non_blocking=(device.type == "cuda"))
+                if model_type == "m5_rectodino_v2":
+                    ms = dino_extractor.forward_multiscale(ct_norm, already_normalized=True)
+                    out = model(ct_norm, dino_tokens=ms["tokens"], dino_skips=ms["skips"], radial_zyx=rad_t)
+                else:
+                    tokens = dino_extractor(ct_norm, already_normalized=True)
+                    if model_type == "m2_dino_probe":
+                        out = {"ink_logits": model(tokens, target_shape_dhw=tuple(int(v) for v in cts[0].shape))}
+                    elif model_type == "m4_rectodino":
+                        out = model(ct_norm, dino_tokens=tokens, radial_zyx=rad_t)
+                    else:
+                        raise ValueError(f"Unsupported model_type: {model_type}")
+        return torch.sigmoid(out["ink_logits"][:, 0].float()).cpu().numpy().astype(np.float32)
+
+    if not tta:
+        arr = _forward_batch(ct_list, rad_list)
+        return [arr[i] for i in range(arr.shape[0])]
+
+    acc = np.zeros((len(ct_list), *ct_list[0].shape), dtype=np.float32)
+    dummy_lbls = [np.zeros(c.shape, dtype=np.int8) for c in ct_list]
+    for k_rot in range(4):
+        cts_r: list[np.ndarray] = []
+        rads_r: list[np.ndarray | None] = []
+        for c, dl, r in zip(ct_list, dummy_lbls, rad_list):
+            cr, _, rr = apply_3d_spatial_aug(
+                c, dl, r, k_rot=k_rot, flip_z=False, flip_y=False, flip_x=False
+            )
+            cts_r.append(cr)
+            rads_r.append(rr)
+        prob_r = _forward_batch(cts_r, rads_r)
+        acc += np.ascontiguousarray(np.rot90(prob_r, k=(4 - k_rot) % 4, axes=(2, 3)))
+    acc *= 0.25
+    return [acc[i] for i in range(acc.shape[0])]
+
+
 def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
     """Render 220-DPI publication-grade 2x2 grouped bar chart with zero text overlap."""
     import matplotlib
@@ -459,6 +534,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dino-ckpt", type=Path, default=None)
     parser.add_argument("--dummy-dino", action="store_true")
     parser.add_argument("--tta", action="store_true", help="4-fold YX rot90 test-time augmentation")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=0,
+        help="Batch size for M2-M5b evaluation (0 = auto: 4 on CUDA, 1 on CPU)",
+    )
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args(argv)
 
@@ -469,6 +550,7 @@ def main(argv: list[str] | None = None) -> None:
     device = torch.device(
         args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
     )
+    eval_bs = int(args.batch_size) if int(args.batch_size) > 0 else (4 if device.type == "cuda" else 1)
 
     manifest = json.loads((args.cache_dir / "manifest.json").read_text())
     val_records = [r for r in manifest["crops"] if r["split"] == "val_unseen"]
@@ -565,8 +647,37 @@ def main(argv: list[str] | None = None) -> None:
             if examples_by_scroll[scroll_name]["path"] == rec_path:
                 examples_by_scroll[scroll_name]["preds"][target_name] = prob_arr[best_z].copy()
 
+    # Preload validation crops once into RAM to avoid repeated disk/Drive decompression across models.
+    t_load = time.perf_counter()
+    preloaded: list[dict[str, Any]] = []
+    for rec in val_records:
+        with np.load(args.cache_dir / rec["path"]) as data:
+            ct_raw = data["ct"]
+            lbl = data["label_map"]
+            rad = data["radial_zyx"] if "radial_zyx" in data.files else None
+        pos = lbl == LABEL_INK
+        neg = (lbl == LABEL_NO_INK) | (lbl == LABEL_VERSO) | (lbl == LABEL_VERSO_FIBRE) | (lbl == LABEL_AIR)
+        mask = pos | neg
+        preloaded.append(
+            {
+                "rec": rec,
+                "scroll": rec["scroll"],
+                "path": rec["path"],
+                "voxel_size_um": float(rec["voxel_size_um"]),
+                "ct_raw": ct_raw,
+                "lbl": lbl,
+                "rad": rad,
+                "pos": pos,
+                "neg": neg,
+                "mask": mask,
+                "y_crop": pos[mask].astype(np.int8),
+            }
+        )
+    print(f"Preloaded {len(preloaded)} val_unseen crops in {time.perf_counter() - t_load:.2f}s (device={device}, bs={eval_bs})", flush=True)
+
     # Evaluate model-by-model so fine-tuned DINOVOL weights apply cleanly without cross-leakage.
     for mname, (mtype, mobj, dino_sd) in models_to_run.items():
+        t_model = time.perf_counter()
         if dino_extractor is not None and hasattr(dino_extractor, "backbone"):
             bb = dino_extractor.backbone
             if dino_sd:
@@ -577,43 +688,79 @@ def main(argv: list[str] | None = None) -> None:
             elif base_dino_snapshot:
                 bb.load_state_dict(base_dino_snapshot, strict=False)
 
-        for rec in val_records:
-            scroll = rec["scroll"]
-            with np.load(args.cache_dir / rec["path"]) as data:
-                ct_raw = data["ct"]
-                lbl = data["label_map"]
-                rad = data["radial_zyx"] if "radial_zyx" in data.files else None
-
-            pos = lbl == LABEL_INK
-            neg = (lbl == LABEL_NO_INK) | (lbl == LABEL_VERSO) | (lbl == LABEL_VERSO_FIBRE) | (lbl == LABEL_AIR)
-            mask = pos | neg
-            y_crop = pos[mask].astype(np.int8)
-
-            if mtype == "m1":
-                prob = _predict_stos_m1(mobj, ct_raw, float(rec["voxel_size_um"]), device)
-            else:
-                prob = _predict_ink3d(
+        if mtype == "m1":
+            for item in preloaded:
+                prob = _predict_stos_m1(mobj, item["ct_raw"], item["voxel_size_um"], device)
+                _record_metrics(
+                    mname,
+                    item["scroll"],
+                    item["path"],
+                    item["ct_raw"],
+                    item["lbl"],
+                    prob,
+                    item["pos"],
+                    item["neg"],
+                    item["y_crop"],
+                    item["mask"],
+                )
+        else:
+            # Batch consecutive homogeneous-shape / homogeneous-radial crops up to eval_bs.
+            i = 0
+            while i < len(preloaded):
+                key0 = (tuple(preloaded[i]["ct_raw"].shape), preloaded[i]["rad"] is not None)
+                j = i + 1
+                while j < len(preloaded) and (j - i) < eval_bs:
+                    keyj = (tuple(preloaded[j]["ct_raw"].shape), preloaded[j]["rad"] is not None)
+                    if keyj != key0:
+                        break
+                    j += 1
+                chunk = preloaded[i:j]
+                probs = _predict_ink3d_batch(
                     mtype,
                     mobj,
-                    ct_raw,
-                    rad,
+                    [it["ct_raw"] for it in chunk],
+                    [it["rad"] for it in chunk],
                     dino_extractor=dino_extractor,
                     device=device,
                     tta=bool(args.tta),
                 )
-
-            _record_metrics(mname, scroll, rec["path"], ct_raw, lbl, prob, pos, neg, y_crop, mask)
-
-            if has_ensemble and mname == "M5_rectodino_v2":
-                m5_probs_by_path[rec["path"]] = prob
-            elif has_ensemble and mname == "M5b_rectodino_v2_ft":
-                p5 = m5_probs_by_path.pop(rec["path"])
-                ens_prob = 0.5 * (p5 + prob)
-                _record_metrics("M5_M5b_ensemble", scroll, rec["path"], ct_raw, lbl, ens_prob, pos, neg, y_crop, mask)
+                for item, prob in zip(chunk, probs):
+                    _record_metrics(
+                        mname,
+                        item["scroll"],
+                        item["path"],
+                        item["ct_raw"],
+                        item["lbl"],
+                        prob,
+                        item["pos"],
+                        item["neg"],
+                        item["y_crop"],
+                        item["mask"],
+                    )
+                    if has_ensemble and mname == "M5_rectodino_v2":
+                        m5_probs_by_path[item["path"]] = prob
+                    elif has_ensemble and mname == "M5b_rectodino_v2_ft":
+                        p5 = m5_probs_by_path.pop(item["path"])
+                        ens_prob = 0.5 * (p5 + prob)
+                        _record_metrics(
+                            "M5_M5b_ensemble",
+                            item["scroll"],
+                            item["path"],
+                            item["ct_raw"],
+                            item["lbl"],
+                            ens_prob,
+                            item["pos"],
+                            item["neg"],
+                            item["y_crop"],
+                            item["mask"],
+                        )
+                i = j
 
         # Restore base DINOVOL weights after finishing this model
         if dino_extractor is not None and hasattr(dino_extractor, "backbone") and base_dino_snapshot:
             dino_extractor.backbone.load_state_dict(base_dino_snapshot, strict=False)
+        eff_bs = 1 if mtype == "m1" else eval_bs
+        print(f"[{mname}] evaluated {len(preloaded)} crops in {time.perf_counter() - t_model:.2f}s (bs={eff_bs})", flush=True)
 
     m5_probs_by_path.clear()
 
@@ -630,6 +777,8 @@ def main(argv: list[str] | None = None) -> None:
                 "pr_auc": compute_pr_auc(ys, ss),
                 "neighbor_bleed_ratio": float(np.mean(sc_st["bleed"])) if sc_st["bleed"] else float("nan"),
                 "air_fp_rate": float(np.mean(sc_st["air_fp"])) if sc_st["air_fp"] else float("nan"),
+                "n_bleed_crops": len(sc_st["bleed"]),
+                "n_air_crops": len(sc_st["air_fp"]),
                 "n_pos": int((ys == 1).sum()),
                 "n_neg": int((ys == 0).sum()),
             }
@@ -639,6 +788,8 @@ def main(argv: list[str] | None = None) -> None:
                 "pr_auc": compute_pr_auc(y_all, s_all),
                 "neighbor_bleed_ratio": float(np.mean(st["bleed"])) if st["bleed"] else float("nan"),
                 "air_fp_rate": float(np.mean(st["air_fp"])) if st["air_fp"] else float("nan"),
+                "n_bleed_crops": len(st["bleed"]),
+                "n_air_crops": len(st["air_fp"]),
                 "n_pos": int((y_all == 1).sum()),
                 "n_neg": int((y_all == 0).sum()),
             },
