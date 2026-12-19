@@ -1,0 +1,202 @@
+{
+  "n_val_crops": 78,
+  "tta": false,
+  "models": {
+    "M1_stos_zero_shot": {
+      "overall": {
+        "roc_auc": 0.5859093613986063,
+        "pr_auc": 0.3201229119828235,
+        "neighbor_bleed_ratio": 1.3034230697561393,
+        "air_fp_rate": 0.050576998750703074,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.802810339438718,
+          "pr_auc": 0.5764333246825668,
+          "neighbor_bleed_ratio": 0.9588112318888307,
+          "air_fp_rate": 0.033778050928517725,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.49928107514646525,
+          "pr_auc": 0.2808357296229354,
+          "neighbor_bleed_ratio": 1.5003441199660301,
+          "air_fp_rate": 0.062896227153639,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M2_dino_probe": {
+      "overall": {
+        "roc_auc": 0.7601289223928697,
+        "pr_auc": 0.5620353253745661,
+        "neighbor_bleed_ratio": 0.7762900401245464,
+        "air_fp_rate": 0.25475205509708476,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8306034090728046,
+          "pr_auc": 0.6670973949201764,
+          "neighbor_bleed_ratio": 0.9091240875422955,
+          "air_fp_rate": 0.2500770487117045,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.7386366123455661,
+          "pr_auc": 0.5361882939474906,
+          "neighbor_bleed_ratio": 0.7003848701715469,
+          "air_fp_rate": 0.2581803931130303,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M3_resunet": {
+      "overall": {
+        "roc_auc": 0.6876492709772847,
+        "pr_auc": 0.4988039567690619,
+        "neighbor_bleed_ratio": 0.9680464863777161,
+        "air_fp_rate": 0.3052634944518407,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8142194049092737,
+          "pr_auc": 0.67647163310793,
+          "neighbor_bleed_ratio": 0.8680196963250637,
+          "air_fp_rate": 0.308179495009509,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.6411674129003796,
+          "pr_auc": 0.43700381766567825,
+          "neighbor_bleed_ratio": 1.0252046521220888,
+          "air_fp_rate": 0.30312509404288396,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M4_rectodino": {
+      "overall": {
+        "roc_auc": 0.8037109653968362,
+        "pr_auc": 0.5709022138760766,
+        "neighbor_bleed_ratio": 1.1665667051618749,
+        "air_fp_rate": 0.10083157234849074,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8727502208277089,
+          "pr_auc": 0.6921426650837271,
+          "neighbor_bleed_ratio": 0.8255278477445245,
+          "air_fp_rate": 0.09642807732928883,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.7752227497716813,
+          "pr_auc": 0.5284795023262027,
+          "neighbor_bleed_ratio": 1.3614460522575038,
+          "air_fp_rate": 0.10406080202923881,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M5_rectodino_v2": {
+      "overall": {
+        "roc_auc": 0.8084280152565476,
+        "pr_auc": 0.5714713606747521,
+        "neighbor_bleed_ratio": 0.6534699587659403,
+        "air_fp_rate": 0.01989417797169433,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8488363034318065,
+          "pr_auc": 0.6745137077002594,
+          "neighbor_bleed_ratio": 0.7675926201045513,
+          "air_fp_rate": 0.01626546975846092,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.7873597538681726,
+          "pr_auc": 0.5455383059831622,
+          "neighbor_bleed_ratio": 0.588257009429591,
+          "air_fp_rate": 0.022555230661398834,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M5b_rectodino_v2_ft": {
+      "overall": {
+        "roc_auc": 0.8135817485653528,
+        "pr_auc": 0.5441449398083646,
+        "neighbor_bleed_ratio": 0.5992770222100344,
+        "air_fp_rate": 0.013432442310612457,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8208769847875543,
+          "pr_auc": 0.520496572822816,
+          "neighbor_bleed_ratio": 0.7466752640902996,
+          "air_fp_rate": 0.010266991427422247,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.8219846821880662,
+          "pr_auc": 0.5640187133601224,
+          "neighbor_bleed_ratio": 0.5150494554213115,
+          "air_fp_rate": 0.01575377295828528,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    },
+    "M5_M5b_ensemble": {
+      "overall": {
+        "roc_auc": 0.8195312307932276,
+        "pr_auc": 0.5577048986642338,
+        "neighbor_bleed_ratio": 0.6214530522173102,
+        "air_fp_rate": 0.01666331032697016,
+        "n_pos": 50962,
+        "n_neg": 144770
+      },
+      "per_scroll": {
+        "PHerc0009B": {
+          "roc_auc": 0.8381036462772374,
+          "pr_auc": 0.5788248498344033,
+          "neighbor_bleed_ratio": 0.7500586789101362,
+          "air_fp_rate": 0.013266230989811998,
+          "n_pos": 16677,
+          "n_neg": 49579
+        },
+        "PHerc0814": {
+          "roc_auc": 0.8165878198199664,
+          "pr_auc": 0.5580670150330411,
+          "neighbor_bleed_ratio": 0.5479641226785523,
+          "air_fp_rate": 0.019154501840886143,
+          "n_pos": 34285,
+          "n_neg": 95191
+        }
+      }
+    }
+  }
+}

@@ -1,19 +1,171 @@
-# `ink3d` — Native `8–9 µm` 3D Ink Detection (`RectoDINO-3D`)
+# ink3d — RectoDINO-v2: Native 8.64–9.36 µm 3D Ink Detection for Herculaneum Scrolls
 
-MIT-licensed research repository targeting the **Vesuvius Challenge `$150,000` 3D Ink Detection Prize** (deadline: **January 10, 2027**).
+Rule-compliant, segmentation-free **3D ink detection** operating directly at native **8.64–9.36 µm** voxel resolution for the [Vesuvius Challenge](https://scrollprize.org/) **3D Ink Detection Prize** and **December 2026 Monthly Progress Prize**.
 
-## Key Design Decisions
-1. **Exact native `8.64–9.36 µm / 1.2 m / 113–116 keV` physics:** Warps public non-Grand-Prize `stos` 3D scribble labels onto their real low-res ESRF scans via S3 `r2` affine + thin-plate-spline (`TPS`) transforms (sub-voxel RMS).
-2. **Fail-closed compliance guards (`src/ink3d/guards.py`):** Hard-blocks the reserved highest-Z third (`z >= (2 * Z_max) // 3`) of all 13 eligible 2027 Grand Prize scroll volumes and enforces the `<= 2.5 mm` per-side inference crop limit.
-3. **Controlled Leave-One-Scroll-Out CV (`PHerc0814` @ `9.362 µm / 113 keV`, `PHerc0009B` @ `8.640 µm / 116 keV`):** Benchmarks M1 (`stos` baseline floor) vs M2 (frozen `DINOVOL-8um` probe) vs M3 (`stride=1` 3D ResUNet) vs M4 (**`RectoDINO-3D`**: `stride=1` 3D ResUNet + `DINOVOL-8um` multi-scale fusion + Exception 1 umbilicus radial vector `r_hat` w/ 30% dropout + auxiliary sheet head + anti-bleed loss).
+On strict Leave-One-Scroll-Out evaluation across **78 completely unseen crops** (`PHerc0814` `9.362 µm / 113 keV` and `PHerc0009B` `8.640 µm / 116 keV`; `50,962` ink + `144,770` negative voxels), the **`RectoDINO-v2` ensemble (`M5_M5b_ensemble`)** achieves:
 
-## Local Setup & Phase 0 Verification
+- **+0.2336 ROC-AUC over official `stos-25.57m-linear-fs4`** (`0.8195` vs `0.5859` overall; **`0.8220` (`M5b`) / `0.8166` (ensemble) vs `0.4993` on `PHerc0814`**, matching 9 of 13 Grand Prize scans).
+- **2.7× lower Neighbor-Sheet Bleed Ratio on `PHerc0814`** (`0.5150` `M5b` / `0.5480` ensemble vs `1.5003` `stos`).
+- **3.0–3.8× lower Air-Cavity False Positive Rate than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0506` `stos`, and **7.5× lower** than Phase 2 `M4` `0.1008`).
 
+![Leave-One-Scroll-Out Shootout Metrics](docs/figures/shootout_metrics.png)
+
+---
+
+## 1. Motivation: The Scan-Physics & Resolution Gap
+
+All 13 eligible 2027 Grand Prize scroll volumes were scanned at **`9.362 µm / 1.2 m / 113 keV`** (9 scrolls) or **`8.640 µm / 1.2 m / 116 keV`** (4 scrolls). The existing public 3D ink checkpoint (`scrollprize/stos`, `stos-25.57m-linear-fs4.pt`) was trained primarily on `2.4 µm / 0.2 m / 77–78 keV` data and predicts at `field_stride = 4` (`~37.4 µm` spatial stride at `9.362 µm`), causing two failure modes:
+
+1. **Cross-energy domain collapse:** Zero-shot `stos` drops to `0.4993` ROC-AUC (chance) on `PHerc0814` (`9.362 µm / 113 keV`).
+2. **Inter-sheet bleed:** Predicting at `stride=4` spreads ink activations onto adjacent papyrus wraps (`Bleed Ratio = 1.5003` on `PHerc0814`).
+
+To bridge this cleanly with zero segmentation at inference time, `ink3d` warps public `stos_ink_labels.parquet` 3D scribbles via verified S3 affine+TPS (`r2`, schema `1.3.0`) transforms directly onto native `8.64–9.36 µm` volumes (sub-voxel landmark RMS `0.31–0.33` vx).
+
+![Verified TPS Warp Alignment](docs/figures/phase0_warp_alignment.png)
+
+---
+
+## 2. Benchmark Results (Strict Leave-One-Scroll-Out, No TTA)
+
+Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops, `16,677` ink / `49,579` negative; `PHerc0814`: `45` crops, `34,285` ink / `95,191` negative). Full machine-readable output: [`docs/results/shootout_summary.json`](docs/results/shootout_summary.json) and [`docs/results/shootout_table.md`](docs/results/shootout_table.md).
+
+| Model | Overall ROC-AUC | Overall PR-AUC | `PHerc0009B` (`8.64 µm`) ROC | `PHerc0814` (`9.36 µm`) ROC | Bleed Ratio *(lower better)* | Air FP Rate *(lower better)* |
+|---|---:|---:|---:|---:|---:|---:|
+| `M1_stos_zero_shot` *(official baseline)* | 0.5859 | 0.3201 | 0.8028 | 0.4993 | 1.3034 | 0.0506 |
+| `M3_resunet` *(native `stride=1` 3D CNN)* | 0.6876 | 0.4988 | 0.8142 | 0.6412 | 0.9680 | 0.3053 |
+| `M2_dino_probe` *(frozen `DINOVOL-8µm` probe)* | 0.7601 | 0.5620 | 0.8306 | 0.7386 | 0.7763 | 0.2548 |
+| `M4_rectodino` *(Phase 2: token fusion)* | 0.8037 | 0.5709 | **0.8728** | 0.7752 | 1.1666 | 0.1008 |
+| `M5_rectodino_v2` *(Phase 3: frozen multi-scale)* | 0.8084 | **0.5715** | 0.8488 | 0.7874 | 0.6535 | 0.0199 |
+| `M5b_rectodino_v2_ft` *(Phase 3: last 2 ViT blocks unfrozen)* | 0.8136 | 0.5441 | 0.8209 | **0.8220** | **0.5993** *(0.5150 on 0814)* | **0.0134** |
+| **`M5_M5b_ensemble`** *(50/50 blend)* | **0.8195** | 0.5577 | 0.8381 | 0.8166 | 0.6215 *(0.5480 on 0814)* | 0.0167 |
+
+![Qualitative Overlays on Unseen Validation Scrolls](docs/figures/shootout_qualitative_overlays.png)
+
+### Key Empirical Findings
+
+1. **Multi-scale `DINOVOL-8µm` skip fusion + sheet gating fixes both bleed and air voids.** Adding pretrained `stride=1/2/4` `embed_skips` from `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`) alongside `stride=8` ViT tokens, plus direct conservative dark-air negative supervision (`ct > 0`, `ct <= min(p05, 0.5 * median_nz)`), cut `PHerc0814` Bleed Ratio from `1.3614` (`M4`) to `0.5150` (`M5b`) and Air FP Rate from `0.1008` (`M4`) to `0.0134` (`M5b`).
+2. **Orientation sensitivity (4-fold `rot90` TTA hurts every learned model).** Running identical evaluations with 4-fold YX `rot90` test-time augmentation *lowered* overall ROC-AUC on every single model:
+   - `M2_dino_probe`: `0.7601 → 0.7361` (`-0.0240`)
+   - `M3_resunet`: `0.6876 → 0.6682` (`-0.0194`)
+   - `M4_rectodino`: `0.8037 → 0.7815` (`-0.0222`)
+   - `M5_rectodino_v2`: `0.8084 → 0.7951` (`-0.0134`)
+   - `M5b_rectodino_v2_ft`: `0.8136 → 0.8008` (`-0.0128`)
+   Inference therefore disables `rot90` TTA by default.
+3. **Frozen vs. unfrozen resolution trade-off.** Unfreezing the last 2 ViT blocks (`M5b`) improved `PHerc0814` (`9.362 µm / 113 keV`: `0.7874 → 0.8220`) while dropping `PHerc0009B` (`8.640 µm / 116 keV`: `0.8488 → 0.8209`), because the 4-scroll training split contained zero `8.640 µm` scrolls. The 50/50 ensemble recovered both, and the final release checkpoint (`rectodino_v2_all6_ema.pt`) includes all 6 non-Grand-Prize `stos` scrolls (`PHerc0139`, `PHerc0500P2`, `PHerc1667`, `PHercParis4`, `PHerc0814`, `PHerc0009B`).
+
+---
+
+## 3. Architecture & Training Recipe (`RectoDINO-v2`)
+
+- **Native `stride=1` 3D Residual U-Net** (`widths=(32, 64, 128, 192)`, `GroupNorm + SiLU`, `Dropout3d=0.15`) operating on robust-MAD-normalized CT (matching `dinovol_2/eval/embed_volume.py`) concatenated with an optional 3-channel outward radial unit vector `[0, r_y, r_x]` computed from the scroll's umbilicus (**Exception 1**, with 30% radial dropout so the model also works cleanly when no umbilicus file exists).
+- **Multi-scale gated `DINOVOL-8µm` fusion:** Uses pure-PyTorch `DinoVolFeatureExtractor` (no `vc_reader` C++ build required) to fuse `embed_skips` (`32, 64, 128` ch at `stride=1, 2, 4`) and ViT patch tokens (`480` ch at `stride=8`) into the encoder via learned sigmoid gates.
+- **Sheet-gated ink head:** Outputs `ink_logits = raw_ink_logits + softplus(s) * logsigmoid(sheet_logits)`, suppressing empty air while preserving papyrus sheet logits unmodified.
+- **Loss & regularization:** `ScribbleInkLoss` combining category-weighted BCE (`label_smoothing=0.08` on `ink`/`no_ink`, hard `0.0` on `verso`/`verso_fibre`/`air`), quadratic anti-bleed penalty on `verso`/`verso_fibre` (`bleed_weight=0.50`), quadratic air-cavity penalty (`air_bleed_weight=0.50`), auxiliary papyrus-vs-air head (`sheet_aux_weight=0.25`), physics-balanced scroll sampling, `PHerc0139` `pag0`/`pag50` phase-contrast swapping, and EMA (`decay=0.992`).
+- **Dataset cache (`cache_128_v3`, `1,744` native `128³` crops):** `PHerc0139` (`556`), `PHerc1667` (`700`), `PHercParis4` (`395`), `PHerc0500P2` (`15`), `PHerc0814` (`45`), `PHerc0009B` (`33`).
+
+---
+
+## 4. Strict 3D Ink Prize Compliance
+
+- **Zero Grand Prize training data:** `src/ink3d/guards.py::assert_training_region_allowed` fails closed on the reserved highest-`z` third (`z >= (2 * Z_max) // 3`) of all 13 eligible 2027 Grand Prize scrolls listed in `src/ink3d/registry.py`. All training, validation, and hyperparameter selection in this release used **only the 6 non-Grand-Prize public `stos` scrolls** — zero voxels from any Grand Prize scroll were used for training.
+- **Whitelisted pretrained weights only:** `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`).
+- **Inference crop constraint (`<= 2.5 mm`):** `src/ink3d/guards.py::assert_inference_crop_compliant` enforces `max(crop_shape_zyx) * voxel_size_um <= 2500 µm` before running inference (default `crop_size=192` → `1.80 mm` at `9.362 µm`, `1.66 mm` at `8.640 µm`). No segmentation or mesh input is used; only optional umbilicus JSON (**Exception 1**) and separable 3D Hann overlap blending (**Exception 2**).
+
+---
+
+## 5. Grand Prize Inference Previews (Strictly Inference-Only)
+
+Below are `192³` (`<= 2.5 mm`) off-umbilicus (`+1200 px` radial offset) upper-1/3 previews generated with the final release weights (`rectodino_v2_all6_ema.pt`), showing cross-section CT+ink, face-on tangential CT (via 3D CT gradient structure tensor), and face-on tangential ink MIP.
+
+| `PHerc0125` (`9.362 µm / 113 keV`, off-umbilicus) | `PHerc0800` (`8.640 µm / 116 keV`, off-umbilicus) |
+|---|---|
+| ![PHerc0125 Preview](docs/figures/gp_preview_PHerc0125.png) | ![PHerc0800 Preview](docs/figures/gp_preview_PHerc0800.png) |
+
+---
+
+## 6. Release Weights & Integrity
+
+- **Release checkpoint:** `rectodino_v2_all6_ema.pt` (EMA weights trained across all 6 non-GP `stos` scrolls, warm-started from `M5_rectodino_v2/best.pt`, 6 epochs at `lr=1e-4`)
+- **Size:** `23,221,903` bytes (`22.1 MiB`)
+- **SHA-256:** `b65b8483ea07230935a024861475c49dd1fcd6acee1b7cc63cd7fb564dace3df`
+- **Base backbone required at inference:** `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`)
+
+*(Model weights are distributed separately from git via release artifacts / Hugging Face.)*
+
+---
+
+## 7. Quickstart
+
+### Install
 ```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest -v
-.venv/bin/python scripts/verify_phase0_warps.py
+git clone https://github.com/ScrollPrize/villa.git /path/to/villa
+pip install -e ".[dinovol,dev]"
+pytest -v
 ```
 
-See [SPEC.md](SPEC.md) for the full compliance contract and shootout matrix.
+### Run compliant `<= 2.5 mm` 3D inference on a Grand Prize scroll bbox
+```bash
+python -u -m ink3d.infer \
+  --ckpt rectodino_v2_all6_ema.pt \
+  --scroll PHerc0125 \
+  --bbox 16000 4000 5200 16192 4192 5392 \
+  --crop-size 192 \
+  --overlap 32 \
+  --auto-umbilicus \
+  --villa-dir /path/to/villa \
+  --dino-ckpt teacher_step_640000.pt \
+  --out pherc0125_ink.npz \
+  --tangential-preview-png pherc0125_tangential.png
+```
+
+### Reproduce dataset cache, training, and Leave-One-Scroll-Out benchmark
+```bash
+# 1. Build native 8.64-9.60 um 128^3 crop cache
+python -u -m ink3d.dataset_builder \
+  --parquet stos_ink_labels.parquet \
+  --transforms-dir ./transforms \
+  --out-dir ./cache_128_v3 \
+  --crop-size 128 \
+  --max-crops-map PHerc0139:556,PHerc1667:700,PHercParis4:395 \
+  --include-phase-variants
+
+# 2. Train RectoDINO-v2 (M5)
+python -u -m ink3d.train \
+  --model m5_rectodino_v2 \
+  --cache-dir ./cache_128_v3 \
+  --out-dir ./runs/m5_rectodino_v2 \
+  --villa-dir /path/to/villa \
+  --dino-ckpt teacher_step_640000.pt \
+  --epochs 35 --batch-size 4 --grad-accum 4 \
+  --lr 3e-4 --weight-decay 1e-2 --label-smoothing 0.08 \
+  --bleed-weight 0.50 --air-bleed-weight 0.50 --dropout 0.15 --ema-decay 0.992 \
+  --ram-cache --mine-air-negatives --physics-balanced --resume
+
+# 3. Evaluate Leave-One-Scroll-Out shootout (no TTA)
+python -u -m ink3d.eval \
+  --cache-dir ./cache_128_v3 \
+  --out-dir ./eval_release \
+  --m1-stos-ckpt stos-25.57m-linear-fs4.pt \
+  --m2-ckpt ./runs/m2_dino_probe/best.pt \
+  --m3-ckpt ./runs/m3_resunet/best.pt \
+  --m4-ckpt ./runs/m4_rectodino/best.pt \
+  --m5-ckpt ./runs/m5_rectodino_v2/best.pt \
+  --m5b-ckpt ./runs/m5b_rectodino_v2_ft/best.pt \
+  --villa-dir /path/to/villa \
+  --dino-ckpt teacher_step_640000.pt
+```
+
+See [`notebooks/ink3d_release_a100.ipynb`](notebooks/ink3d_release_a100.ipynb) for the full Colab A100 reproduction notebook.
+
+---
+
+## 8. Limitations & Phase 4 Roadmap
+
+- **Current limitation (patchy vs. stroke-width predictions):** Because public `stos` labels consist of sparse wide scribble annotations rather than dense pixel-level letter masks, `RectoDINO-v2` accurately separates inked regions from uninked papyrus, neighboring wraps, and empty air (`0.8195` ROC-AUC, `0.515` bleed, `0.013` air FP), **but** Grand Prize previews still show broad ink patches rather than crisp, consecutively legible Greek letter strokes required for the `$150,000` 3D Ink Detection Prize.
+- **Next step (Phase 4):** Cross-modal 2D-to-3D dense letter distillation — projecting dense aligned letter ink labels (e.g., `ink_9um` and legal lower-2/3 `z < (2 * Z_max) // 3` Grand Prize surface segments) into native `8.64–9.36 µm` 3D coordinates, scaling context to `192³–256³` (`1.8–2.4 mm`), and ensembling both whitelisted `DINOVOL` backbones (`dinovol_8um_ps192_102126` + `dinovol_ps8_9.6um_101626`).
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
