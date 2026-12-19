@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from .registry import GRAND_PRIZE_SCROLLS
 
 
@@ -11,15 +13,27 @@ class ComplianceViolationError(RuntimeError):
 
 def assert_training_region_allowed(scroll: str, z_min: float, z_max: float) -> None:
     """Reject any training region overlapping the reserved highest-z third of a GP scroll."""
-    if z_max < z_min:
+    z0 = float(z_min)
+    z1 = float(z_max)
+    if not (math.isfinite(z0) and math.isfinite(z1)):
+        raise ValueError(f"Non-finite z-range [{z_min!r}, {z_max!r}] for scroll {scroll!r}")
+    if z1 < z0:
         raise ValueError(f"Invalid z-range [{z_min}, {z_max}] for scroll {scroll!r}")
 
     key = scroll.strip()
     match = GRAND_PRIZE_SCROLLS.get(key)
     if match is None:
         lower = key.lower()
+        parts = set(lower.replace("\\", "/").split("/"))
         for name, spec in GRAND_PRIZE_SCROLLS.items():
-            if name.lower() == lower or spec.volume_id == key:
+            nl = name.lower()
+            vid = spec.volume_id
+            if (
+                nl == lower
+                or vid == key
+                or nl in parts
+                or any(p == vid or p.startswith(f"{vid}-") for p in parts)
+            ):
                 match = spec
                 break
 
@@ -27,7 +41,7 @@ def assert_training_region_allowed(scroll: str, z_min: float, z_max: float) -> N
         return
 
     limit = match.z_forbidden_start
-    if float(z_max) > float(limit) or float(z_min) >= float(limit):
+    if z1 > float(limit) or z0 >= float(limit):
         raise ComplianceViolationError(
             f"FORBIDDEN TRAINING REGION: {match.name} z=[{z_min}, {z_max}] overlaps "
             f"reserved upper-third holdout z >= {limit} (shape_z={match.shape_zyx[0]})."
@@ -43,13 +57,17 @@ def assert_inference_crop_compliant(
     """Enforce the official <= 2.5 mm per-side inference crop limit."""
     if len(crop_shape_zyx) != 3 or any(int(s) <= 0 for s in crop_shape_zyx):
         raise ValueError(f"Invalid crop_shape_zyx={crop_shape_zyx!r}")
-    if voxel_size_um <= 0:
+    vox = float(voxel_size_um)
+    lim_mm = float(max_mm)
+    if not math.isfinite(vox) or vox <= 0.0:
         raise ValueError(f"Invalid voxel_size_um={voxel_size_um!r}")
+    if not math.isfinite(lim_mm) or lim_mm <= 0.0:
+        raise ValueError(f"Invalid max_mm={max_mm!r}")
 
-    max_side_um = float(max(crop_shape_zyx)) * float(voxel_size_um)
-    limit_um = float(max_mm) * 1000.0
+    max_side_um = float(max(crop_shape_zyx)) * vox
+    limit_um = lim_mm * 1000.0
     if max_side_um > limit_um + 1e-6:
         raise ComplianceViolationError(
-            f"INFERENCE CROP TOO LARGE: shape={crop_shape_zyx} at {voxel_size_um:.3f} um/vx "
-            f"spans {max_side_um / 1000.0:.3f} mm > {max_mm:.3f} mm limit."
+            f"INFERENCE CROP TOO LARGE: shape={crop_shape_zyx} at {vox:.3f} um/vx "
+            f"spans {max_side_um / 1000.0:.3f} mm > {lim_mm:.3f} mm limit."
         )

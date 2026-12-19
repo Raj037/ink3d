@@ -40,3 +40,24 @@ def test_inference_crop_2p5mm_rule() -> None:
     # 300^3 at 9.362um = 2.809mm > 2.5mm -> rejected
     with pytest.raises(ComplianceViolationError):
         assert_inference_crop_compliant((300, 256, 256), 9.362)
+
+
+def test_guards_reject_nonfinite_inputs() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            assert_training_region_allowed("PHerc0125", bad, 100.0)
+        with pytest.raises(ValueError):
+            assert_training_region_allowed("PHerc0125", 0.0, bad)
+        with pytest.raises(ValueError):
+            assert_inference_crop_compliant((128, 128, 128), bad)
+        with pytest.raises(ValueError):
+            assert_inference_crop_compliant((128, 128, 128), 9.362, max_mm=bad)
+    with pytest.raises(ValueError):
+        assert_inference_crop_compliant((128, 128, 128), 9.362, max_mm=0.0)
+    # GP S3 path must also be blocked (not just bare scroll name / volume ID)
+    with pytest.raises(ComplianceViolationError):
+        assert_training_region_allowed(
+            "vesuvius-challenge-open-data/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr",
+            15000,
+            16000,
+        )

@@ -596,3 +596,64 @@ def test_pr_auc_and_roc_auc_tie_order_invariance() -> None:
     assert abs(compute_pr_auc(y_p2, s_part) - (5.0 / 6.0)) < 1e-12
     assert abs(compute_roc_auc(y_p1, s_part) - compute_roc_auc(y_p2, s_part)) < 1e-12
 
+    # Non-finite prediction scores must fail closed instead of being silently dropped
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        s_bad = np.array([0.9, bad, 0.2, 0.1])
+        with pytest.raises(ValueError, match="Non-finite"):
+            compute_pr_auc(y_p1, s_bad)
+        with pytest.raises(ValueError, match="Non-finite"):
+            compute_roc_auc(y_p1, s_bad)
+    # Non-binary labels must fail closed
+    with pytest.raises(ValueError, match="binary"):
+        compute_roc_auc(np.array([0, 2, 1]), np.array([0.1, 0.2, 0.3]))
+    with pytest.raises(ValueError, match="binary"):
+        compute_pr_auc(np.array([0, 2, 1]), np.array([0.1, 0.2, 0.3]))
+
+
+def test_infer_npz_respects_bbox_and_origin(tmp_path: Path) -> None:
+    from ink3d.models import ResUNet3D
+
+    vol = np.full((12, 12, 12), 100, dtype=np.uint8)
+    vol_path = tmp_path / "input.npz"
+    np.savez_compressed(vol_path, ct=vol)
+
+    model = ResUNet3D(in_channels=1, widths=(8, 16, 24, 32))
+    ckpt_path = tmp_path / "m3_tiny.pt"
+    torch.save(
+        {
+            "model_type": "m3_resunet",
+            "model_state_dict": model.state_dict(),
+            "widths": [8, 16, 24, 32],
+            "dropout_p": 0.0,
+        },
+        ckpt_path,
+    )
+
+    out_path = tmp_path / "out.npz"
+    cmd = [
+        sys.executable,
+        "-m",
+        "ink3d.infer",
+        "--volume",
+        str(vol_path),
+        "--ckpt",
+        str(ckpt_path),
+        "--bbox",
+        "2", "3", "4", "8", "10", "11",
+        "--crop-size",
+        "8",
+        "--overlap",
+        "0",
+        "--voxel-size-um",
+        "9.362",
+        "--device",
+        "cpu",
+        "--out",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    with np.load(out_path) as d:
+        assert tuple(d["ink_prob"].shape) == (6, 7, 7)
+        assert tuple(d["origin_zyx"].tolist()) == (2, 3, 4)
+

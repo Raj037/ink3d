@@ -49,8 +49,14 @@ def _select_device(requested: str | None = None) -> torch.device:
 
 
 def _compute_roc_auc_fast(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    y = np.asarray(y_true, dtype=np.int8)
-    s = np.asarray(y_score, dtype=np.float64)
+    y = np.asarray(y_true, dtype=np.int8).ravel()
+    s = np.asarray(y_score, dtype=np.float64).ravel()
+    if y.shape != s.shape:
+        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if not np.isfinite(s).all():
+        raise ValueError("Non-finite prediction scores are not allowed in _compute_roc_auc_fast")
+    if not np.isin(y, (0, 1)).all():
+        raise ValueError("y_true must contain only binary labels {0, 1}")
     pos = y == 1
     neg = y == 0
     n_pos = int(pos.sum())

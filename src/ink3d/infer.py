@@ -84,6 +84,8 @@ def infer_volume_tiled(
 
                 crop = np.zeros((s, s, s), dtype=volume_zyx.dtype)
                 crop[:dz, :dy, :dx] = volume_zyx[z0:z1, y0:y1, x0:x1]
+                if not np.isfinite(crop).all():
+                    raise ValueError(f"Non-finite CT values in tile origin={(oz0 + z0, oy0 + y0, ox0 + x0)}")
                 if int((crop > 0).sum()) == 0:
                     continue
 
@@ -93,6 +95,8 @@ def infer_volume_tiled(
                 )
                 if pred.shape != (s, s, s):
                     raise RuntimeError(f"predict_crop_fn returned {pred.shape}, expected {(s, s, s)}")
+                if not np.isfinite(pred).all():
+                    raise RuntimeError(f"Non-finite prediction returned for tile origin={(oz0 + z0, oy0 + y0, ox0 + x0)}")
 
                 w_tile = win[:dz, :dy, :dx]
                 prob_sum[z0:z1, y0:y1, x0:x1] += pred[:dz, :dy, :dx] * w_tile
@@ -136,9 +140,10 @@ def extract_tangential_slab(
         grads = grads[:: max(1, grads.shape[0] // 100_000)]
     tensor = grads.T @ grads
     eigvals, eigvecs = np.linalg.eigh(tensor)
-    normal = eigvecs[:, int(np.argmax(eigvals))]
-    u = eigvecs[:, 0]
-    v = eigvecs[:, 1]
+    idx_ord = np.argsort(eigvals)
+    u = eigvecs[:, int(idx_ord[0])]
+    v = eigvecs[:, int(idx_ord[1])]
+    normal = eigvecs[:, int(idx_ord[2])]
     normal /= max(float(np.linalg.norm(normal)), 1e-8)
     u /= max(float(np.linalg.norm(u)), 1e-8)
     v /= max(float(np.linalg.norm(v)), 1e-8)
@@ -253,30 +258,41 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError(f"Unknown Grand Prize scroll {args.scroll!r}")
         spec = GRAND_PRIZE_SCROLLS[args.scroll]
         vol_source = spec.s3_volume_path
-        voxel_um = float(args.voxel_size_um or spec.voxel_size_um)
+        voxel_um = float(spec.voxel_size_um if args.voxel_size_um is None else args.voxel_size_um)
         title = f"{spec.name} ({voxel_um:.3f} um)"
     else:
         vol_source = args.volume
-        voxel_um = float(args.voxel_size_um or 9.362)
+        voxel_um = float(9.362 if args.voxel_size_um is None else args.voxel_size_um)
         title = Path(str(vol_source)).name
 
     assert_inference_crop_compliant((int(args.crop_size), int(args.crop_size), int(args.crop_size)), voxel_um)
+    if args.bbox is not None and args.z_roi is not None:
+        raise ValueError("Specify at most one of --bbox or --z-roi, not both.")
+
+    def _slice_bounds(shape_zyx: tuple[int, ...]) -> tuple[int, int, int, int, int, int]:
+        d_lim, h_lim, w_lim = (int(v) for v in shape_zyx)
+        if args.bbox is not None:
+            bz0, by0, bx0, bz1, by1, bx1 = (int(v) for v in args.bbox)
+        elif args.z_roi is not None:
+            bz0, bz1 = (int(v) for v in args.z_roi)
+            by0, bx0, by1, bx1 = 0, 0, h_lim, w_lim
+        else:
+            return 0, 0, 0, d_lim, h_lim, w_lim
+        if not (0 <= bz0 < bz1 <= d_lim and 0 <= by0 < by1 <= h_lim and 0 <= bx0 < bx1 <= w_lim):
+            raise ValueError(
+                f"Invalid crop bounds {(bz0, by0, bx0, bz1, by1, bx1)} for volume shape {(d_lim, h_lim, w_lim)}"
+            )
+        return bz0, by0, bx0, bz1, by1, bx1
 
     if str(vol_source).endswith(".npy"):
         arr = np.load(vol_source)
-        z0, y0, x0 = 0, 0, 0
-        if args.bbox is not None:
-            z0, y0, x0, z1, y1, x1 = (int(v) for v in args.bbox)
-            subvol = np.asarray(arr[z0:z1, y0:y1, x0:x1])
-        elif args.z_roi is not None:
-            z0, z1 = (int(v) for v in args.z_roi)
-            subvol = np.asarray(arr[z0:z1])
-        else:
-            subvol = np.asarray(arr)
+        z0, y0, x0, z1, y1, x1 = _slice_bounds(arr.shape)
+        subvol = np.asarray(arr[z0:z1, y0:y1, x0:x1])
     elif str(vol_source).endswith(".npz"):
         with np.load(vol_source) as d:
-            subvol = np.asarray(d["ct"])
-        z0, y0, x0 = 0, 0, 0
+            arr = np.asarray(d["ct"])
+        z0, y0, x0, z1, y1, x1 = _slice_bounds(arr.shape)
+        subvol = np.asarray(arr[z0:z1, y0:y1, x0:x1])
     else:
         import s3fs
         import zarr
@@ -289,14 +305,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             root = zarr.open(str(vol_source), mode="r")
         arr = root["0"] if isinstance(root, zarr.hierarchy.Group) else root
-        if args.bbox is not None:
-            z0, y0, x0, z1, y1, x1 = (int(v) for v in args.bbox)
-        elif args.z_roi is not None:
-            z0, z1 = (int(v) for v in args.z_roi)
-            y0, x0, y1, x1 = 0, 0, int(arr.shape[1]), int(arr.shape[2])
-        else:
-            z0, y0, x0 = 0, 0, 0
-            z1, y1, x1 = (int(v) for v in arr.shape)
+        z0, y0, x0, z1, y1, x1 = _slice_bounds(arr.shape)
         subvol = np.asarray(arr[z0:z1, y0:y1, x0:x1])
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))

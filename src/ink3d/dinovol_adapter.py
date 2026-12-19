@@ -17,6 +17,8 @@ def _robust_normalize_single_3d(vol: torch.Tensor) -> torch.Tensor:
     ``dinovol_2/eval/embed_volume.py::statistics_from_histogram``. Zero voxels stay ``0.0``.
     """
     x = vol.float()
+    if not bool(torch.isfinite(x).all()):
+        raise ValueError("Non-finite CT values encountered in _robust_normalize_single_3d")
     nz_mask = x != 0
     if not bool(nz_mask.any()):
         return torch.zeros_like(x, dtype=torch.float32)

@@ -117,6 +117,10 @@ def warp_xyz(
             out = out + tf.forward_tps.evaluate(pts)
         return out
 
+    if tf.forward_tps is not None and tf.inverse_tps is None:
+        raise ValueError(
+            "Cannot apply inverse transform: forward_tps is present without inverse_tps."
+        )
     A_inv = np.linalg.inv(A)
     out = (pts - b[None, :]) @ A_inv.T
     if tf.inverse_tps is not None:

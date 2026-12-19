@@ -37,9 +37,15 @@ PALETTE = {
 
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Exact rank-based ROC-AUC handling ties."""
-    y = np.asarray(y_true, dtype=np.int8)
-    s = np.asarray(y_score, dtype=np.float64)
+    """Exact rank-based ROC-AUC handling ties; raises on non-finite predictions or non-binary labels."""
+    y = np.asarray(y_true, dtype=np.int8).ravel()
+    s = np.asarray(y_score, dtype=np.float64).ravel()
+    if y.shape != s.shape:
+        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if not np.isfinite(s).all():
+        raise ValueError("Non-finite prediction scores are not allowed in evaluation metrics.")
+    if not np.isin(y, (0, 1)).all():
+        raise ValueError("y_true must contain only binary labels {0, 1}.")
     pos = y == 1
     neg = y == 0
     n_pos = int(pos.sum())
@@ -61,12 +67,15 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 
 def compute_pr_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Tie-invariant step-wise Average Precision (PR-AUC) matching sklearn."""
+    """Tie-invariant step-wise Average Precision (PR-AUC) matching sklearn; raises on non-finite/non-binary inputs."""
     y = np.asarray(y_true, dtype=np.int8).ravel()
     s = np.asarray(y_score, dtype=np.float64).ravel()
-    ok = np.isfinite(s)
-    y = y[ok]
-    s = s[ok]
+    if y.shape != s.shape:
+        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if not np.isfinite(s).all():
+        raise ValueError("Non-finite prediction scores are not allowed in evaluation metrics.")
+    if not np.isin(y, (0, 1)).all():
+        raise ValueError("y_true must contain only binary labels {0, 1}.")
     n_pos = int((y == 1).sum())
     if n_pos == 0 or y.size == 0:
         return float("nan")
@@ -141,6 +150,8 @@ def compute_neighbor_bleed_ratio(
 
 def compute_air_fp_rate(ct_raw: np.ndarray, prob: np.ndarray, label_map: np.ndarray) -> float:
     """Mean predicted ink probability inside conservative dark empty air-cavity voxels."""
+    if not np.isfinite(prob).all() or not np.isfinite(ct_raw).all():
+        raise ValueError("Non-finite values in prob or ct_raw are not allowed in compute_air_fp_rate.")
     mask = mine_conservative_air_mask(ct_raw, label_map)
     if not bool(mask.any()):
         return float("nan")
@@ -295,7 +306,7 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
         ("roc_auc", "ROC-AUC (higher better)", 1.32),
         ("pr_auc", "PR-AUC (higher better)", 1.32),
         ("neighbor_bleed_ratio", "Neighbor-Sheet Bleed Ratio (lower better)", 1.35),
-        ("air_fp_rate", "Air-Cavity FP Rate (lower better)", 1.35),
+        ("air_fp_rate", "Mean Air-Cavity Ink Prob (lower better)", 1.35),
     ]
 
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.2), dpi=220)
@@ -356,7 +367,7 @@ def plot_shootout_metrics(summary: dict[str, Any], out_path: Path) -> None:
         fontsize=9,
     )
     fig.suptitle(
-        "Leave-One-Scroll-Out Shootout on Unseen Native 8.64-9.36 um Scrolls",
+        "Unseen-Scroll Validation Shootout (Native 8.64-9.36 um)",
         fontsize=12.5,
         fontweight="bold",
         y=0.995,
@@ -417,7 +428,7 @@ def write_markdown_table(summary: dict[str, Any], out_path: Path) -> None:
     lines = [
         "# Unseen-Scroll Validation Shootout Results",
         "",
-        "| Model | Overall ROC-AUC | Overall PR-AUC | Bleed Ratio | Air FP Rate | Per-Scroll ROC-AUC |",
+        "| Model | Overall ROC-AUC | Overall PR-AUC | Bleed Ratio | Mean Air-Cavity Ink Prob | Per-Scroll ROC-AUC |",
         "|---|---:|---:|---:|---:|---|",
     ]
     for mname, info in summary["models"].items():
@@ -466,7 +477,9 @@ def main(argv: list[str] | None = None) -> None:
 
     models_to_run: dict[str, tuple[str, Any, dict[str, torch.Tensor] | None]] = {}
     need_dino = False
-    if args.m1_stos_ckpt and args.villa_dir:
+    if args.m1_stos_ckpt:
+        if not args.villa_dir:
+            raise ValueError("--villa-dir is required when --m1-stos-ckpt is set")
         models_to_run["M1_stos_zero_shot"] = ("m1", _load_stos_m1(args.m1_stos_ckpt, args.villa_dir, device), None)
     for key, ckpt_path in [
         ("M2_dino_probe", args.m2_ckpt),
@@ -514,6 +527,8 @@ def main(argv: list[str] | None = None) -> None:
         y_vals: np.ndarray,
         eval_mask: np.ndarray,
     ) -> None:
+        if not np.isfinite(prob_arr).all():
+            raise ValueError(f"Non-finite predictions in {target_name} for {rec_path}")
         s_crop = prob_arr[eval_mask].astype(np.float32)
         bleed = compute_neighbor_bleed_ratio(ct_arr, prob_arr, lbl_arr)
         air_fp = compute_air_fp_rate(ct_arr, prob_arr, lbl_arr)

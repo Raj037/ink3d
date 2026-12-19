@@ -1,6 +1,6 @@
-# Leave-One-Scroll-Out Shootout Results
+# Unseen-Scroll Validation Shootout Results (Fixed 4-Train / 2-Val Split)
 
-| Model | Overall ROC-AUC | Overall PR-AUC | Bleed Ratio | Air FP Rate | Per-Scroll ROC-AUC |
+| Model | Overall ROC-AUC | Overall PR-AUC *(archived)* | Bleed Ratio | Mean Air-Cavity Ink Prob | Per-Scroll ROC-AUC |
 |---|---:|---:|---:|---:|---|
 | `M1_stos_zero_shot` | 0.5859 | 0.3201 | 1.3034 | 0.0506 | PHerc0009B: 0.8028, PHerc0814: 0.4993 |
 | `M2_dino_probe` | 0.7601 | 0.5620 | 0.7763 | 0.2548 | PHerc0009B: 0.8306, PHerc0814: 0.7386 |

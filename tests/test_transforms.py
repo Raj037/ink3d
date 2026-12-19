@@ -65,3 +65,29 @@ def test_tps_residual_matches_analytic_shift() -> None:
     assert stats["fwd_max"] < 1e-6
     assert stats["inv_max"] < 1e-6
     np.testing.assert_allclose(warp_xyz([[10.0, 20.0, 30.0]], tf), [[11.5, 18.0, 30.5]], atol=1e-6)
+
+
+def test_inverse_without_inverse_tps_raises() -> None:
+    import pytest
+
+    raw = {
+        "schema_version": "1.3.0",
+        "fixed_volume": "fixed.zarr",
+        "transformation_matrix": [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        "deformation": {
+            "model": "thin-plate-spline",
+            "kernel": "-r",
+            "centre": [0.0, 0.0, 0.0],
+            "scale": 10.0,
+            "control_points": [[0.0, 0.0, 0.0]],
+            "weights": [[0.0, 0.0, 0.0]],
+            "affine": [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        },
+    }
+    tf = load_transform_json(raw)
+    with pytest.raises(ValueError, match="inverse_tps"):
+        warp_xyz([[1.0, 2.0, 3.0]], tf, use_inverse=True)

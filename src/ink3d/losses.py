@@ -107,12 +107,14 @@ class ScribbleInkLoss(nn.Module):
         else:
             air_bleed_loss = zero
 
-        # Auxiliary sheet-presence supervision (papyrus vs air) using labels from the same crop
+        # Auxiliary sheet-presence supervision (papyrus vs air) using ONLY known classes from this crop
         if sheet_logits is not None and self.sheet_aux_weight > 0.0:
-            labeled_mask = label_map >= 0
-            if bool(labeled_mask.any()):
-                s_logits = sheet_logits[:, 0][labeled_mask].float()
-                s_targets = (label_map[labeled_mask] != LABEL_AIR).float()
+            known_mask = torch.zeros_like(label_map, dtype=torch.bool)
+            for cls_id in self.class_shares:
+                known_mask = known_mask | (label_map == cls_id)
+            if bool(known_mask.any()):
+                s_logits = sheet_logits[:, 0][known_mask].float()
+                s_targets = (label_map[known_mask] != LABEL_AIR).float()
                 sheet_loss = F.binary_cross_entropy_with_logits(s_logits, s_targets)
             else:
                 sheet_loss = zero

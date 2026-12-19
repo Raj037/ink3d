@@ -6,7 +6,7 @@ On a fixed **4-scroll train / 2-unseen-scroll validation split** (**78 unseen cr
 
 - **+0.2336 ROC-AUC over official `stos-25.57m-linear-fs4`** (`0.8195` vs `0.5859` overall; **`0.8220` (`M5b`) / `0.8166` (ensemble) vs `0.4993` on `PHerc0814`**, matching 9 of 13 Grand Prize scans).
 - **2.7× lower Neighbor-Sheet Bleed Ratio on `PHerc0814`** (`0.5150` `M5b` / `0.5480` ensemble vs `1.5003` `stos`).
-- **3.0–3.8× lower Air-Cavity False Positive Rate than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0506` `stos`, and **7.5× lower** than Phase 2 `M4` `0.1008`).
+- **3.0–3.8× lower Mean Air-Cavity Ink Probability than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0506` `stos`, and **7.5× lower** than Phase 2 `M4` `0.1008`).
 
 ![Unseen-Scroll Validation Shootout Metrics](docs/figures/shootout_metrics.png)
 
@@ -29,7 +29,7 @@ To bridge this cleanly with zero segmentation at inference time, `ink3d` warps p
 
 Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops, `16,677` ink / `49,579` negative; `PHerc0814`: `45` crops, `34,285` ink / `95,191` negative). Full machine-readable output: [`docs/results/shootout_summary.json`](docs/results/shootout_summary.json) and [`docs/results/shootout_table.md`](docs/results/shootout_table.md).
 
-| Model | Overall ROC-AUC | Overall PR-AUC | `PHerc0009B` (`8.64 µm`) ROC | `PHerc0814` (`9.36 µm`) ROC | Bleed Ratio *(lower better)* | Air FP Rate *(lower better)* |
+| Model | Overall ROC-AUC | Overall PR-AUC | `PHerc0009B` (`8.64 µm`) ROC | `PHerc0814` (`9.36 µm`) ROC | Bleed Ratio *(lower better)* | Mean Air-Cavity Ink Prob *(lower better)* |
 |---|---:|---:|---:|---:|---:|---:|
 | `M1_stos_zero_shot` *(official baseline)* | 0.5859 | 0.3201 | 0.8028 | 0.4993 | 1.3034 | 0.0506 |
 | `M3_resunet` *(native `stride=1` 3D CNN)* | 0.6876 | 0.4988 | 0.8142 | 0.6412 | 0.9680 | 0.3053 |
@@ -45,11 +45,12 @@ Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops
 
 > [!NOTE]
 > 1. **Fixed split & checkpoint selection:** Training used 4 non-GP scrolls (`PHerc0139`, `PHerc0500P2`, `PHerc1667`, `PHercParis4`) and evaluation used the remaining 2 non-GP scrolls (`PHerc0814`, `PHerc0009B`). Those 2 unseen validation scrolls also selected `best.pt` during training; this is not 6-fold leave-one-scroll-out cross-validation or a separate untouched third test split.
-> 2. **Average-Precision tie-order fix:** In the initial `v0.1.0` commit (`ac5be73`), `compute_pr_auc` did not collapse tied prediction scores before accumulating precision, so reordering equally scored examples could change PR-AUC. `src/ink3d/eval.py` now collapses tied thresholds (matching `sklearn.metrics.average_precision_score`) and is verified by tie-permutation unit tests. `compute_roc_auc`, `Bleed Ratio`, and `Air FP Rate` were unaffected (`compute_roc_auc` already averaged tied ranks). The PR-AUC column above records the archived `v0.1.0` run and has not yet been re-scored on the saved per-voxel predictions, so the exact effect of the tie fix on those archived PR-AUC values remains unmeasured.
+> 2. **Average-Precision tie-order fix:** In the initial `v0.1.0` commit (`ac5be73`), `compute_pr_auc` did not collapse tied prediction scores before accumulating precision, so reordering equally scored examples could change PR-AUC. `src/ink3d/eval.py` now collapses tied thresholds (matching `sklearn.metrics.average_precision_score`), rejects non-finite prediction scores in both `compute_pr_auc` and `compute_roc_auc`, and is verified by unit tests. `compute_roc_auc`, `Bleed Ratio`, and `Mean Air-Cavity Ink Prob` were unaffected by the tie bug (`compute_roc_auc` already averaged tied ranks). The PR-AUC column above records the archived `v0.1.0` run and has not yet been re-scored on the saved per-voxel predictions, so the exact effect of the tie fix on those archived PR-AUC values remains unmeasured.
+> 3. **Metric naming note (`air_fp_rate`):** The JSON field `air_fp_rate` in `docs/results/shootout_summary.json` stores `compute_air_fp_rate`, which is the **mean predicted ink probability** in selected conservative dark air-cavity voxels — *not* a thresholded false-positive rate. Display labels now reflect this accurately while keeping the JSON key for backwards compatibility.
 
 ### Key Empirical Findings
 
-1. **Multi-scale `DINOVOL-8µm` skip fusion + sheet gating fixes both bleed and air voids.** Adding pretrained `stride=1/2/4` `embed_skips` from `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`) alongside `stride=8` ViT tokens, plus direct conservative dark-air negative supervision (`ct > 0`, `ct <= min(p05, 0.5 * median_nz)`), cut `PHerc0814` Bleed Ratio from `1.3614` (`M4`) to `0.5150` (`M5b`) and Air FP Rate from `0.1008` (`M4`) to `0.0134` (`M5b`).
+1. **Multi-scale `DINOVOL-8µm` skip fusion + sheet gating fixes both bleed and air voids.** Adding pretrained `stride=1/2/4` `embed_skips` from `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`) alongside `stride=8` ViT tokens, plus direct conservative dark-air negative supervision (`ct > 0`, `ct <= min(p05, 0.5 * median_nz)`), cut `PHerc0814` Bleed Ratio from `1.3614` (`M4`) to `0.5150` (`M5b`) and Mean Air-Cavity Ink Prob from `0.1008` (`M4`) to `0.0134` (`M5b`).
 2. **Orientation sensitivity (4-fold `rot90` TTA hurts every learned model).** Running identical evaluations with 4-fold YX `rot90` test-time augmentation *lowered* overall ROC-AUC on every single model:
    - `M2_dino_probe`: `0.7601 → 0.7361` (`-0.0240`)
    - `M3_resunet`: `0.6876 → 0.6682` (`-0.0194`)
@@ -124,7 +125,7 @@ python -u -m ink3d.infer \
   --tangential-preview-png pherc0125_tangential.png
 ```
 
-### Reproduce dataset cache, training, and Leave-One-Scroll-Out benchmark
+### Reproduce dataset cache, training, and unseen-scroll validation benchmark
 ```bash
 # 1. Build native 8.64-9.60 um 128^3 crop cache
 python -u -m ink3d.dataset_builder \
@@ -147,7 +148,7 @@ python -u -m ink3d.train \
   --bleed-weight 0.50 --air-bleed-weight 0.50 --dropout 0.15 --ema-decay 0.992 \
   --ram-cache --mine-air-negatives --physics-balanced --resume
 
-# 3. Evaluate Leave-One-Scroll-Out shootout (no TTA)
+# 3. Evaluate unseen-scroll validation shootout (fixed 4-train / 2-val split, no TTA)
 python -u -m ink3d.eval \
   --cache-dir ./cache_128_v3 \
   --out-dir ./eval_release \
@@ -167,7 +168,7 @@ See [`notebooks/ink3d_release_a100.ipynb`](notebooks/ink3d_release_a100.ipynb) f
 
 ## 8. Limitations & Phase 4 Roadmap
 
-- **Current limitation (patchy vs. stroke-width predictions):** Because public `stos` labels consist of sparse wide scribble annotations rather than dense pixel-level letter masks, `RectoDINO-v2` accurately separates inked regions from uninked papyrus, neighboring wraps, and empty air (`0.8195` ROC-AUC, `0.515` bleed, `0.013` air FP), **but** Grand Prize previews still show broad ink patches rather than crisp, consecutively legible Greek letter strokes required for the `$150,000` 3D Ink Detection Prize.
+- **Current limitation (patchy vs. stroke-width predictions):** Because public `stos` labels consist of sparse wide scribble annotations rather than dense pixel-level letter masks, `RectoDINO-v2` accurately separates inked regions from uninked papyrus, neighboring wraps, and empty air (`0.8195` ROC-AUC, `0.515` bleed, `0.013` mean air-cavity ink prob), **but** Grand Prize previews still show broad ink patches rather than crisp, consecutively legible Greek letter strokes required for the `$150,000` 3D Ink Detection Prize.
 - **Next step (Phase 4):** Cross-modal 2D-to-3D dense letter distillation — projecting dense aligned letter ink labels (e.g., `ink_9um` and legal lower-2/3 `z < (2 * Z_max) // 3` Grand Prize surface segments) into native `8.64–9.36 µm` 3D coordinates, scaling context to `192³–256³` (`1.8–2.4 mm`), and ensembling both whitelisted `DINOVOL` backbones (`dinovol_8um_ps192_102126` + `dinovol_ps8_9.6um_101626`).
 
 ---
