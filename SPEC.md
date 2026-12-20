@@ -35,4 +35,4 @@
 - **M4 (Phase 2):** `RectoDINO-3D` (`stride=1` 3D ResUNet + `DINOVOL-8um` token fusion + umbilicus `r_hat` w/ 30% dropout + auxiliary sheet head + anti-bleed loss).
 - **M5 / M5b (`v0.1.0` Release):** `RectoDINO-v2` (multi-scale `embed_skips` + ViT tokens + sheet-gated ink head + conservative dark-air negative mining + EMA; `M5b` unfreezes last 2 ViT blocks; **zero Grand Prize training data**).
 
-Metrics: ROC-AUC (tie-averaged rank), PR-AUC (tie-invariant step-wise AP; archived `v0.1.0` table pending re-scoring), Neighbor-Sheet Bleed Ratio (mean predicted probability at `±6/8/10` vx along smoothed CT normal divided by mean probability on `LABEL_INK`), and Mean Air-Cavity Ink Prob (JSON key `air_fp_rate`).
+Metrics: ROC-AUC (tie-averaged rank), PR-AUC (tie-invariant step-wise AP; re-scored 2026-12-19 on the fixed code), Neighbor-Sheet Bleed Ratio (mean predicted probability at `±6/8/10` vx along smoothed CT normal divided by mean probability on `LABEL_INK`), and Mean Air-Cavity Ink Prob (JSON key `air_fp_rate`).
