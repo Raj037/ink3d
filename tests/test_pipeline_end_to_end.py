@@ -729,3 +729,51 @@ def test_eval_batch_parity_and_crop_counts(tmp_path: Path) -> None:
     assert summary["models"]["M3_resunet"]["per_scroll"]["PHerc0009B"]["n_bleed_crops"] == 2
     assert summary["models"]["M3_resunet"]["per_scroll"]["PHerc0814"]["n_bleed_crops"] == 1
 
+
+def test_infer_multi_checkpoint_ensemble_matches_mean(tmp_path: Path) -> None:
+    from ink3d.models import ResUNet3D
+
+    vol = np.random.default_rng(3).integers(20, 220, size=(12, 12, 12), dtype=np.uint8)
+    vol_path = tmp_path / "input.npz"
+    np.savez_compressed(vol_path, ct=vol)
+
+    ckpts = []
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        m = ResUNet3D(in_channels=1, widths=(8, 16, 24, 32))
+        cp = tmp_path / f"m3_{seed}.pt"
+        torch.save(
+            {
+                "model_type": "m3_resunet",
+                "model_state_dict": m.state_dict(),
+                "widths": [8, 16, 24, 32],
+                "dropout_p": 0.0,
+            },
+            cp,
+        )
+        ckpts.append(cp)
+
+    def _run_infer(ckpt_args: list[str], out_p: Path) -> np.ndarray:
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "ink3d.infer",
+                "--volume", str(vol_path),
+                "--ckpt", *ckpt_args,
+                "--crop-size", "8",
+                "--overlap", "0",
+                "--voxel-size-um", "9.362",
+                "--device", "cpu",
+                "--out", str(out_p),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+        with np.load(out_p) as d:
+            return d["ink_prob"].astype(np.float32)
+
+    p1 = _run_infer([str(ckpts[0])], tmp_path / "p1.npz")
+    p2 = _run_infer([str(ckpts[1])], tmp_path / "p2.npz")
+    pe = _run_infer([str(ckpts[0]), str(ckpts[1])], tmp_path / "pe.npz")
+    np.testing.assert_allclose(pe, 0.5 * (p1 + p2), atol=2e-3)
+

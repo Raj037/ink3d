@@ -6,7 +6,7 @@ On a fixed **4-scroll train / 2-unseen-scroll validation split** (**78 unseen cr
 
 - **+0.2330 ROC-AUC over official `stos-25.57m-linear-fs4`** (`0.8195` vs `0.5865` overall; **`0.8220` (`M5b`) / `0.8165` (ensemble) vs `0.5003` on `PHerc0814`**, matching 9 of 13 Grand Prize scans).
 - **2.7–2.9× lower Neighbor-Sheet Bleed Ratio on `PHerc0814`** (`0.5151` `M5b` / `0.5480` ensemble vs `1.5051` `stos`).
-- **3.0–3.8× lower Mean Air-Cavity Ink Probability than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0505` `stos`, and **7.5× lower** than Phase 2 `M4` `0.1008`).
+- **3.0–3.8× lower Mean Air-Cavity Ink Probability than `stos`** (`0.0134` `M5b` / `0.0167` ensemble vs `0.0505` `stos`; **7.5× lower** [`M5b`] / **6.0× lower** [ensemble] than Phase 2 `M4` `0.1008`).
 
 ![Unseen-Scroll Validation Shootout Metrics](docs/figures/shootout_metrics.png)
 
@@ -48,10 +48,13 @@ Evaluated on the exact same 78 unseen validation crops (`PHerc0009B`: `33` crops
 > 2. **Average-Precision tie-order fix:** In the initial `v0.1.0` commit (`ac5be73`), `compute_pr_auc` did not collapse tied prediction scores before accumulating precision, so reordering equally scored examples could change PR-AUC. `src/ink3d/eval.py` now collapses tied thresholds (matching `sklearn.metrics.average_precision_score`), rejects non-finite prediction scores in both `compute_pr_auc` and `compute_roc_auc`, and is verified by unit tests. `compute_roc_auc`, `Bleed Ratio`, and `Mean Air-Cavity Ink Prob` were unaffected by the tie bug (`compute_roc_auc` already averaged tied ranks). All metrics in the table above were re-scored on 2026-12-19 with the fixed code (`main` @ `218fefb`) on a Colab L4 GPU (bf16, batch size 4, no TTA). Compared with the archived `v0.1.0` A100 run, overall PR-AUC changed by at most `0.0007` and overall ROC-AUC by at most `0.0006` (per-scroll `≤ 0.0010`), consistent with bf16/hardware numerical differences. The model ranking is unchanged, except that `M4` (`0.5716`) now edges `M5` (`0.5714`) on overall PR-AUC.
 > 3. **Metric naming note (`air_fp_rate`):** The JSON field `air_fp_rate` in `docs/results/shootout_summary.json` stores `compute_air_fp_rate`, which is the **mean predicted ink probability** in selected conservative dark air-cavity voxels — *not* a thresholded false-positive rate. Display labels now reflect this accurately while keeping the JSON key for backwards compatibility.
 > 4. **Bleed-ratio coverage:** The Neighbor-Sheet Bleed Ratio is averaged over the 44 of 78 crops (16 `PHerc0009B`, 28 `PHerc0814`) that contain ink voxels with a valid smoothed-CT normal; Mean Air-Cavity Ink Prob is averaged over all 78 crops. Both counts are recorded as `n_bleed_crops` / `n_air_crops` in `shootout_summary.json`.
+> 5. **Phase 2 vs. Phase 3 training-set & recipe confound:** `M2`–`M4` were trained on Phase 2 `cache_128` (`475` train crops, `widths=(24, 48, 96, 160)`, 25 epochs, without air-negative mining, EMA, dropout, label smoothing, or physics-balanced sampling), whereas `M5`/`M5b` trained on `cache_128_v3` (`1,666` train crops, `widths=(32, 64, 128, 192)`, 35 epochs). Differences from `M4` to `M5`/`M5b` therefore reflect the **combined** architecture + 3.5× data + recipe upgrade rather than a fixed-data ablation.
+> 6. **Air-cavity metric coupling:** `compute_air_fp_rate` scores every model on `mine_conservative_air_mask(ct_raw, label_map)` — the same heuristic mask used by `--mine-air-negatives` during `M5`/`M5b` training (`M1`–`M4` did not train with that mask).
+> 7. **Umbilicus prior & validation crop overlap:** `UMBILICUS_S3_PATHS` covers only training scrolls (`PHerc0139`, `PHercParis4`), so **`0` of `78` validation crops** had `radial_zyx`; the Exception-1 umbilicus prior used by `--auto-umbilicus` on Grand Prize previews is therefore unmeasured on unseen validation scrolls. In addition, `dataset_builder.py` centers `128³` crops on per-cell scribble medians and `eval.py` does not deduplicate overlapping global `(z, y, x)` voxels across adjacent crops.
 
 ### Key Empirical Findings
 
-1. **Multi-scale `DINOVOL-8µm` skip fusion + sheet gating fixes both bleed and air voids.** Adding pretrained `stride=1/2/4` `embed_skips` from `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`) alongside `stride=8` ViT tokens, plus direct conservative dark-air negative supervision (`ct > 0`, `ct <= min(p05, 0.5 * median_nz)`), cut `PHerc0814` Bleed Ratio from `1.3573` (`M4`) to `0.5151` (`M5b`) and Mean Air-Cavity Ink Prob from `0.1008` (`M4`) to `0.0134` (`M5b`).
+1. **Multi-scale `DINOVOL-8µm` skip fusion + sheet gating fixes both bleed and air voids.** Adding pretrained `stride=1/2/4` `embed_skips` from `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`) alongside `stride=8` ViT tokens, plus direct conservative dark-air negative supervision (`ct > 0`, `ct <= min(p05, 0.5 * median_nz)`), cut `PHerc0814` Bleed Ratio from `1.3573` (`M4`) to `0.5151` (`M5b`) and Mean Air-Cavity Ink Prob from `0.1008` overall / `0.1041` on `PHerc0814` (`M4`) to `0.0134` overall / `0.0158` on `PHerc0814` (`M5b`).
 2. **Orientation sensitivity (4-fold `rot90` TTA hurts every learned model).** In the archived `v0.1.0` A100 evaluation (ROC-AUC was unaffected by the PR-AUC tie bug), running identical evaluations with 4-fold YX `rot90` test-time augmentation *lowered* overall ROC-AUC on every single model:
    - `M2_dino_probe`: `0.7601 → 0.7361` (`-0.0240`)
    - `M3_resunet`: `0.6876 → 0.6682` (`-0.0194`)
@@ -93,12 +96,27 @@ Below are `192³` (`<= 2.5 mm`) off-umbilicus (`+1200 px` radial offset) upper-1
 
 ## 6. Release Weights & Integrity
 
-- **Release checkpoint:** `rectodino_v2_all6_ema.pt` (EMA weights trained across all 6 non-GP `stos` scrolls, warm-started from `M5_rectodino_v2/best.pt`, 6 epochs at `lr=1e-4`)
+- **GitHub Release (`v0.1.0`):** https://github.com/Raj037/ink3d/releases/tag/v0.1.0
+- **Release checkpoint:** [`rectodino_v2_all6_ema.pt`](https://github.com/Raj037/ink3d/releases/download/v0.1.0/rectodino_v2_all6_ema.pt) (EMA weights trained across all 6 non-GP `stos` scrolls, warm-started from `M5_rectodino_v2/best.pt`, 6 epochs at `lr=1e-4`; **no held-out validation score** because both validation scrolls are included in this final all-6-scroll checkpoint. The headline `0.8195` ROC-AUC comes from the 4-train / 2-val `M5_M5b_ensemble`, runnable via `ink3d.infer --ckpt m5.pt m5b.pt`.)
 - **Size:** `23,221,903` bytes (`22.1 MiB`)
 - **SHA-256:** `b65b8483ea07230935a024861475c49dd1fcd6acee1b7cc63cd7fb564dace3df`
-- **Base backbone required at inference:** `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`)
+- **Base backbone & public assets:**
+  - `scrollprize/dinovol_8um_ps192_102126` (`teacher_step_640000.pt`)
+  - `scrollprize/stos` (`stos-25.57m-linear-fs4.pt`)
+  - `stos_ink_labels.parquet` (`https://huggingface.co/buckets/scrollprize/datasets/resolve/stos/stos_ink_labels.parquet`)
 
-*(Model weights are distributed separately from git via release artifacts / Hugging Face.)*
+```bash
+# Download release checkpoint + required public Hugging Face assets
+curl -L -o rectodino_v2_all6_ema.pt \
+  https://github.com/Raj037/ink3d/releases/download/v0.1.0/rectodino_v2_all6_ema.pt
+python -c '
+from huggingface_hub import hf_hub_download
+print(hf_hub_download("scrollprize/dinovol_8um_ps192_102126", "teacher_step_640000.pt", local_dir="."))
+print(hf_hub_download("scrollprize/stos", "stos-25.57m-linear-fs4.pt", local_dir="."))
+'
+curl -L -o stos_ink_labels.parquet \
+  https://huggingface.co/buckets/scrollprize/datasets/resolve/stos/stos_ink_labels.parquet
+```
 
 ---
 
@@ -106,6 +124,7 @@ Below are `192³` (`<= 2.5 mm`) off-umbilicus (`+1200 px` radial offset) upper-1
 
 ### Install
 ```bash
+git clone https://github.com/Raj037/ink3d.git && cd ink3d
 git clone https://github.com/ScrollPrize/villa.git /path/to/villa
 pip install -e ".[dinovol,dev]"
 pytest -v

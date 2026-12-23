@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ink3d"
 version = "0.1.0"
-description = "Rule-compliant native 8-9um 3D ink detection (RectoDINO-3D) for the Vesuvius Challenge 3D Ink Detection Prize"
+description = "Rule-compliant native 8-9um 3D ink detection (RectoDINO-v2) for the Vesuvius Challenge 3D Ink Detection Prize"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = {text = "MIT"}
 dependencies = [
     "numpy>=1.26,<2.0",
     "scipy>=1.13",

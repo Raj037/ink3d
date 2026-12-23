@@ -27,7 +27,7 @@
 | **`PHerc0814`** | `20260309142202` (`2.399 µm`) | `20250804134230` (`9.362 µm, 1.2 m, 113 keV`) | `20260309142202-to-20250804134230-r2` (forward) | **`val_unseen`** |
 | **`PHerc0009B`** | `20250820154339` (`2.401 µm`) | `20250521125136` (`8.640 µm, 1.2 m, 116 keV`) | `20250521125136-to-20250820154339-r2` (**inverse**) | **`val_unseen`** |
 
-## 3. Controlled Shootout Criteria (M1–M5b)
+## 3. Unseen-Scroll Validation Shootout Criteria (M1–M5b)
 
 - **M1 (Baseline Floor):** Zero-shot `scrollprize/stos` (`field_stride=4`).
 - **M2 (Diagnostic Probe):** Frozen `DINOVOL-8um` linear/MLP probe (`DinoLinearProbe3D`).

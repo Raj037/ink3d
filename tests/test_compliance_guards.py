@@ -61,3 +61,48 @@ def test_guards_reject_nonfinite_inputs() -> None:
             15000,
             16000,
         )
+
+
+def test_train_dataset_enforces_gp_guard_and_infer_locks_voxel_size(tmp_path) -> None:
+    import json
+    import numpy as np
+    from ink3d.train import CropDataset3D
+    from ink3d import infer
+
+    cache_dir = tmp_path / "bad_cache"
+    cache_dir.mkdir()
+    np.savez_compressed(
+        cache_dir / "crop.npz",
+        ct=np.zeros((8, 8, 8), dtype=np.uint8),
+        label_map=np.zeros((8, 8, 8), dtype=np.int8),
+    )
+    (cache_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "crops": [
+                    {
+                        "path": "crop.npz",
+                        "split": "train",
+                        "scroll": "PHerc0125",
+                        "origin_zyx": [18000, 4000, 4000],
+                        "shape_zyx": [8, 8, 8],
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ComplianceViolationError):
+        CropDataset3D(cache_dir, "train")
+
+    dummy_ckpt = tmp_path / "dummy.pt"
+    dummy_ckpt.write_bytes(b"")
+    with pytest.raises(ValueError, match="voxel-size-um"):
+        infer.main(
+            [
+                "--ckpt", str(dummy_ckpt),
+                "--scroll", "PHerc0125",
+                "--voxel-size-um", "4.0",
+                "--crop-size", "192",
+                "--out", str(tmp_path / "out.npz"),
+            ]
+        )

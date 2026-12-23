@@ -18,6 +18,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from .dinovol_adapter import DinoVolFeatureExtractor, DummyDinoExtractor, robust_normalize_ct_3d
+from .guards import assert_training_region_allowed
 from .losses import (
     LABEL_AIR,
     LABEL_IGNORE,
@@ -254,6 +255,14 @@ class CropDataset3D(Dataset):
         self.records = [r for r in manifest["crops"] if r["split"] in allowed_splits]
         if not self.records:
             raise ValueError(f"No crops found for split={allowed_splits!r} in {manifest_path}")
+        # Fail-closed competition compliance check on every crop record loaded for training
+        for rec in self.records:
+            if "origin_zyx" in rec and "shape_zyx" in rec:
+                z0 = int(rec["origin_zyx"][0])
+                d_len = int(rec["shape_zyx"][0])
+                assert_training_region_allowed(str(rec["scroll"]), z0, z0 + d_len)
+            else:
+                assert_training_region_allowed(str(rec["scroll"]), 0, 10**9)
         self.augment = bool(augment)
         self.mine_air_negatives = bool(mine_air_negatives)
         self.ram_cache = bool(ram_cache)

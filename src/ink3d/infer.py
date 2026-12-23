@@ -227,7 +227,13 @@ def save_tangential_preview_png(ct: np.ndarray, prob: np.ndarray, out_path: Path
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ckpt", type=Path, required=True, help="Trained ink3d checkpoint (.pt)")
+    parser.add_argument(
+        "--ckpt",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="One or more trained ink3d checkpoints (.pt); multiple checkpoints are probability-averaged.",
+    )
     parser.add_argument("--out", type=Path, required=True, help="Output .npz or .zarr path")
     parser.add_argument("--scroll", type=str, default=None, help="Grand Prize scroll name (reads S3 anon)")
     parser.add_argument("--volume", type=str, default=None, help="Local .npz/.npy/.zarr or S3 zarr path")
@@ -258,6 +264,11 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError(f"Unknown Grand Prize scroll {args.scroll!r}")
         spec = GRAND_PRIZE_SCROLLS[args.scroll]
         vol_source = spec.s3_volume_path
+        if args.voxel_size_um is not None and float(args.voxel_size_um) < spec.voxel_size_um - 1e-6:
+            raise ValueError(
+                f"Refusing --voxel-size-um {args.voxel_size_um} < registered Grand Prize voxel size "
+                f"{spec.voxel_size_um} um for {spec.name} (would weaken the <= 2.5 mm crop bound)."
+            )
         voxel_um = float(spec.voxel_size_um if args.voxel_size_um is None else args.voxel_size_um)
         title = f"{spec.name} ({voxel_um:.3f} um)"
     else:
@@ -309,33 +320,46 @@ def main(argv: list[str] | None = None) -> None:
         subvol = np.asarray(arr[z0:z1, y0:y1, x0:x1])
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    model_type = str(ckpt["model_type"])
-    dino_dim = int(ckpt.get("dino_dim", 480))
-    skip_ch = tuple(int(c) for c in ckpt.get("dino_skip_channels", [32, 64, 128]))
-    widths = tuple(int(w) for w in ckpt.get("widths", [24, 48, 96, 160]))
-    dropout_p = float(ckpt.get("dropout_p", 0.0))
-    model = build_ink_model(
-        model_type,
-        dino_dim=dino_dim,
-        dino_skip_channels=skip_ch,
-        widths=widths,  # type: ignore[arg-type]
-        dropout_p=dropout_p,
-    )
-    model.load_state_dict(ckpt["model_state_dict"], strict=True)
-    model.to(device).eval()
+    ckpt_paths = list(args.ckpt) if isinstance(args.ckpt, (list, tuple)) else [args.ckpt]
+    loaded_ckpts: list[tuple[str, torch.nn.Module, dict[str, torch.Tensor] | None, int, tuple[int, ...]]] = []
+    need_dino = False
+    for cp in ckpt_paths:
+        ckpt = torch.load(cp, map_location="cpu", weights_only=False)
+        mtype = str(ckpt["model_type"])
+        dino_dim = int(ckpt.get("dino_dim", 480))
+        skip_ch = tuple(int(c) for c in ckpt.get("dino_skip_channels", [32, 64, 128]))
+        widths = tuple(int(w) for w in ckpt.get("widths", [24, 48, 96, 160]))
+        dropout_p = float(ckpt.get("dropout_p", 0.0))
+        m = build_ink_model(
+            mtype,
+            dino_dim=dino_dim,
+            dino_skip_channels=skip_ch,
+            widths=widths,  # type: ignore[arg-type]
+            dropout_p=dropout_p,
+        )
+        m.load_state_dict(ckpt["model_state_dict"], strict=True)
+        m.to(device).eval()
+        loaded_ckpts.append((mtype, m, ckpt.get("dino_unfrozen_state_dict"), dino_dim, skip_ch))
+        if mtype in ("m2_dino_probe", "m4_rectodino", "m5_rectodino_v2"):
+            need_dino = True
 
     dino_extractor = None
-    if model_type in ("m2_dino_probe", "m4_rectodino", "m5_rectodino_v2"):
+    base_dino_snapshot: dict[str, torch.Tensor] = {}
+    if need_dino:
+        first_dino = next(it for it in loaded_ckpts if it[0] in ("m2_dino_probe", "m4_rectodino", "m5_rectodino_v2"))
         if args.dummy_dino:
-            dino_extractor = DummyDinoExtractor(embed_dim=dino_dim, skip_channels=skip_ch).to(device).eval()
+            dino_extractor = DummyDinoExtractor(embed_dim=first_dino[3], skip_channels=first_dino[4]).to(device).eval()
         else:
             if args.villa_dir is None or args.dino_ckpt is None:
                 raise ValueError("--villa-dir and --dino-ckpt are required for M2/M4/M5 inference")
             dino_extractor = DinoVolFeatureExtractor(args.dino_ckpt, args.villa_dir, frozen=True, device=device)
-            dino_sd = ckpt.get("dino_unfrozen_state_dict")
-            if dino_sd:
-                dino_extractor.backbone.load_state_dict(dino_sd, strict=False)
+            # Snapshot base weights for any keys overridden by unfrozen checkpoints
+            bb_sd = dino_extractor.backbone.state_dict()
+            for _, _, dsd, _, _ in loaded_ckpts:
+                if dsd:
+                    for k in dsd:
+                        if k not in base_dino_snapshot and k in bb_sd:
+                            base_dino_snapshot[k] = bb_sd[k].detach().cpu().clone()
 
     umb_interp = None
     if args.umbilicus is not None:
@@ -351,66 +375,90 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Loaded official S3 umbilicus for {args.scroll} (Exception 1).", flush=True)
 
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    model_label = loaded_ckpts[0][0] if len(loaded_ckpts) == 1 else f"ensemble({','.join(it[0] for it in loaded_ckpts)})"
 
-    @torch.no_grad()
-    def _run_once(crop: np.ndarray, rad_np: np.ndarray | None) -> np.ndarray:
-        ct_norm = (
-            robust_normalize_ct_3d(torch.from_numpy(crop.astype(np.float32)))
-            .unsqueeze(0)
-            .unsqueeze(0)
-            .to(device)
-        )
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            if model_type == "m3_resunet":
-                out = model(ct_norm)
-            else:
-                assert dino_extractor is not None
-                rad_t = None if rad_np is None else torch.from_numpy(rad_np).unsqueeze(0).to(device)
-                if model_type == "m5_rectodino_v2":
-                    ms = dino_extractor.forward_multiscale(ct_norm, already_normalized=True)
-                    out = model(ct_norm, dino_tokens=ms["tokens"], dino_skips=ms["skips"], radial_zyx=rad_t)
+    prob_acc: np.ndarray | None = None
+    for idx_m, (model_type, model, dino_sd, _, _) in enumerate(loaded_ckpts):
+        if dino_extractor is not None and hasattr(dino_extractor, "backbone"):
+            if dino_sd:
+                dino_extractor.backbone.load_state_dict(dino_sd, strict=False)
+            elif base_dino_snapshot:
+                dino_extractor.backbone.load_state_dict(base_dino_snapshot, strict=False)
+
+        @torch.no_grad()
+        def _run_once(
+            crop: np.ndarray,
+            rad_np: np.ndarray | None,
+            _mt: str = model_type,
+            _m: torch.nn.Module = model,
+        ) -> np.ndarray:
+            ct_norm = (
+                robust_normalize_ct_3d(torch.from_numpy(crop.astype(np.float32)))
+                .unsqueeze(0)
+                .unsqueeze(0)
+                .to(device)
+            )
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                if _mt == "m3_resunet":
+                    out = _m(ct_norm)
                 else:
-                    tokens = dino_extractor(ct_norm, already_normalized=True)
-                    if model_type == "m2_dino_probe":
-                        out = {"ink_logits": model(tokens, target_shape_dhw=tuple(int(v) for v in crop.shape))}
+                    assert dino_extractor is not None
+                    rad_t = None if rad_np is None else torch.from_numpy(rad_np).unsqueeze(0).to(device)
+                    if _mt == "m5_rectodino_v2":
+                        ms = dino_extractor.forward_multiscale(ct_norm, already_normalized=True)
+                        out = _m(ct_norm, dino_tokens=ms["tokens"], dino_skips=ms["skips"], radial_zyx=rad_t)
                     else:
-                        out = model(ct_norm, dino_tokens=tokens, radial_zyx=rad_t)
-        return torch.sigmoid(out["ink_logits"][0, 0].float()).cpu().numpy().astype(np.float32)
+                        tokens = dino_extractor(ct_norm, already_normalized=True)
+                        if _mt == "m2_dino_probe":
+                            out = {"ink_logits": _m(tokens, target_shape_dhw=tuple(int(v) for v in crop.shape))}
+                        else:
+                            out = _m(ct_norm, dino_tokens=tokens, radial_zyx=rad_t)
+            return torch.sigmoid(out["ink_logits"][0, 0].float()).cpu().numpy().astype(np.float32)
 
-    def predict_crop(crop: np.ndarray, global_origin: tuple[int, int, int]) -> np.ndarray:
-        rad_np = None
-        if umb_interp is not None:
-            rad_np = compute_radial_field_zyx(
-                tuple(float(v) for v in global_origin),
-                tuple(int(v) for v in crop.shape),
-                umb_interp,
-            )
-        if not args.tta:
-            return _run_once(crop, rad_np)
-        dummy_lbl = np.zeros(crop.shape, dtype=np.int8)
-        acc = np.zeros(crop.shape, dtype=np.float32)
-        for k_rot in range(4):
-            c_r, _, r_r = apply_3d_spatial_aug(
-                crop, dummy_lbl, rad_np, k_rot=k_rot, flip_z=False, flip_y=False, flip_x=False
-            )
-            p_r = _run_once(c_r, r_r)
-            acc += np.ascontiguousarray(np.rot90(p_r, k=(4 - k_rot) % 4, axes=(1, 2)))
-        return acc * 0.25
+        def predict_crop(crop: np.ndarray, global_origin: tuple[int, int, int]) -> np.ndarray:
+            rad_np = None
+            if umb_interp is not None:
+                rad_np = compute_radial_field_zyx(
+                    tuple(float(v) for v in global_origin),
+                    tuple(int(v) for v in crop.shape),
+                    umb_interp,
+                )
+            if not args.tta:
+                return _run_once(crop, rad_np)
+            dummy_lbl = np.zeros(crop.shape, dtype=np.int8)
+            acc = np.zeros(crop.shape, dtype=np.float32)
+            for k_rot in range(4):
+                c_r, _, r_r = apply_3d_spatial_aug(
+                    crop, dummy_lbl, rad_np, k_rot=k_rot, flip_z=False, flip_y=False, flip_x=False
+                )
+                p_r = _run_once(c_r, r_r)
+                acc += np.ascontiguousarray(np.rot90(p_r, k=(4 - k_rot) % 4, axes=(1, 2)))
+            return acc * 0.25
 
-    print(
-        f"Running compliant tiled inference: model={model_type} subvol={subvol.shape} "
-        f"crop={args.crop_size} ({args.crop_size * voxel_um / 1000.0:.3f} mm <= 2.500 mm) "
-        f"overlap={args.overlap} tta={args.tta}",
-        flush=True,
-    )
-    prob = infer_volume_tiled(
-        subvol,
-        predict_crop,
-        crop_size=int(args.crop_size),
-        overlap=int(args.overlap),
-        voxel_size_um=voxel_um,
-        origin_offset_zyx=(z0, y0, x0),
-    )
+        print(
+            f"Running compliant tiled inference [{idx_m + 1}/{len(loaded_ckpts)}]: model={model_type} subvol={subvol.shape} "
+            f"crop={args.crop_size} ({args.crop_size * voxel_um / 1000.0:.3f} mm <= 2.500 mm) "
+            f"overlap={args.overlap} tta={args.tta}",
+            flush=True,
+        )
+        p_cur = infer_volume_tiled(
+            subvol,
+            predict_crop,
+            crop_size=int(args.crop_size),
+            overlap=int(args.overlap),
+            voxel_size_um=voxel_um,
+            origin_offset_zyx=(z0, y0, x0),
+        )
+        if prob_acc is None:
+            prob_acc = p_cur.astype(np.float32)
+        else:
+            prob_acc += p_cur.astype(np.float32)
+        if dino_extractor is not None and hasattr(dino_extractor, "backbone") and base_dino_snapshot:
+            dino_extractor.backbone.load_state_dict(base_dino_snapshot, strict=False)
+
+    assert prob_acc is not None
+    prob = prob_acc / float(len(loaded_ckpts))
+    model_type = model_label
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.suffix == ".zarr":
