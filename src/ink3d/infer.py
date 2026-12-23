@@ -120,6 +120,14 @@ def extract_tangential_slab(
     Uses the 3D CT gradient structure tensor eigenvector of largest eigenvalue as sheet normal.
     Returns ``(tan_ct, tan_prob_mip, normal_zyx)``.
     """
+    if ct.shape != prob.shape:
+        raise ValueError(f"ct shape {ct.shape} != prob shape {prob.shape}")
+    if ct.ndim != 3 or min(ct.shape) < 2:
+        raise ValueError(f"Expected 3D volume with all axes >= 2, got {ct.shape}")
+    if half_thickness < 0:
+        raise ValueError(f"half_thickness must be >= 0, got {half_thickness}")
+    if not np.isfinite(ct).all() or not np.isfinite(prob).all():
+        raise ValueError("Non-finite values in ct or prob are not allowed in extract_tangential_slab")
     ct_f = ct.astype(np.float32)
     d, h, w = ct_f.shape
     ct_s = gaussian_filter(ct_f, sigma=smooth_sigma)
@@ -324,7 +332,7 @@ def main(argv: list[str] | None = None) -> None:
     loaded_ckpts: list[tuple[str, torch.nn.Module, dict[str, torch.Tensor] | None, int, tuple[int, ...]]] = []
     need_dino = False
     for cp in ckpt_paths:
-        ckpt = torch.load(cp, map_location="cpu", weights_only=False)
+        ckpt = torch.load(cp, map_location="cpu", weights_only=True)
         mtype = str(ckpt["model_type"])
         dino_dim = int(ckpt.get("dino_dim", 480))
         skip_ch = tuple(int(c) for c in ckpt.get("dino_skip_channels", [32, 64, 128]))

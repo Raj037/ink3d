@@ -106,3 +106,18 @@ def test_train_dataset_enforces_gp_guard_and_infer_locks_voxel_size(tmp_path) ->
                 "--out", str(tmp_path / "out.npz"),
             ]
         )
+
+
+def test_guards_block_filename_tokens_and_string_crops() -> None:
+    with pytest.raises(ComplianceViolationError):
+        assert_training_region_allowed("PHerc0125_z15000_y0_x0_s128.npz", 15000, 16000)
+    with pytest.raises(ComplianceViolationError):
+        assert_training_region_allowed("20250821151825.zarr", 15000, 16000)
+    with pytest.raises(ValueError, match="Negative"):
+        assert_training_region_allowed("PHerc0125", -5, 100)
+    with pytest.raises(ComplianceViolationError):
+        assert_inference_crop_compliant(("300", "90", "90"), 9.362)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        assert_inference_crop_compliant("123", 9.362)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        assert_inference_crop_compliant((float("inf"), 128, 128), 9.362)  # type: ignore[arg-type]

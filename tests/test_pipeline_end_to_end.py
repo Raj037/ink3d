@@ -257,8 +257,8 @@ def test_smoke_train_eval_infer_pipeline(tmp_path: Path) -> None:
     with np.load(pred_out) as p:
         assert p["ink_prob"].shape == (32, 32, 32)
 
-    # Also test plot helpers directly with synthetic realistic data (for visual QA outside tmp)
-    plot_dir = Path(__file__).resolve().parent.parent / "outputs" / "smoke_qa"
+    # Redirect visual QA plot outputs into tmp_path so pytest never pollutes the working tree
+    plot_dir = tmp_path / "smoke_qa"
     plot_dir.mkdir(parents=True, exist_ok=True)
     demo_summary = {
         "models": {
@@ -504,7 +504,7 @@ def test_phase3_rectodino_v2_loss_air_mining_and_cli(tmp_path: Path) -> None:
     assert tan_png.is_file()
 
     # Visual QA plots for Phase 3 6-model 2x2 layout and tangential slab view
-    plot_dir = Path(__file__).resolve().parent.parent / "outputs" / "smoke_qa"
+    plot_dir = tmp_path / "smoke_qa"
     plot_dir.mkdir(parents=True, exist_ok=True)
     demo_v3 = {
         "models": {
@@ -687,7 +687,7 @@ def test_eval_batch_parity_and_crop_counts(tmp_path: Path) -> None:
     cache_dir.mkdir()
     crops_meta = []
     for idx, ct in enumerate(ct_list):
-        lbl = np.full(ct.shape, 255, dtype=np.uint8)
+        lbl = np.full(ct.shape, -1, dtype=np.int8)
         lbl[4:8, 4:8, 4:8] = 1
         lbl[10:14, 10:14, 10:14] = 0
         rel_name = f"crop_{idx}.npz"
@@ -776,4 +776,20 @@ def test_infer_multi_checkpoint_ensemble_matches_mean(tmp_path: Path) -> None:
     p2 = _run_infer([str(ckpts[1])], tmp_path / "p2.npz")
     pe = _run_infer([str(ckpts[0]), str(ckpts[1])], tmp_path / "pe.npz")
     np.testing.assert_allclose(pe, 0.5 * (p1 + p2), atol=2e-3)
+
+
+def test_metrics_reject_nan_and_wrapped_labels_and_tangential_guards() -> None:
+    from ink3d.infer import extract_tangential_slab
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        compute_roc_auc(np.array([float("nan"), 1.0]), np.array([0.1, 0.9]))
+    with pytest.raises(ValueError, match="binary"):
+        compute_pr_auc(np.array([256, 257]), np.array([0.1, 0.9]))
+
+    ct_nan = np.ones((8, 8, 8), dtype=np.float32)
+    ct_nan[4, 4, 4] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        extract_tangential_slab(ct_nan, np.zeros((8, 8, 8), dtype=np.float32))
+    with pytest.raises(ValueError, match="axes >= 2"):
+        extract_tangential_slab(np.ones((1, 8, 8), dtype=np.float32), np.zeros((1, 8, 8), dtype=np.float32))
 

@@ -39,14 +39,17 @@ PALETTE = {
 
 def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     """Exact rank-based ROC-AUC handling ties; raises on non-finite predictions or non-binary labels."""
-    y = np.asarray(y_true, dtype=np.int8).ravel()
+    y_raw = np.asarray(y_true)
     s = np.asarray(y_score, dtype=np.float64).ravel()
-    if y.shape != s.shape:
-        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if y_raw.ravel().shape != s.shape:
+        raise ValueError(f"y_true shape {y_raw.ravel().shape} != y_score shape {s.shape}")
     if not np.isfinite(s).all():
         raise ValueError("Non-finite prediction scores are not allowed in evaluation metrics.")
-    if not np.isin(y, (0, 1)).all():
+    if np.issubdtype(y_raw.dtype, np.floating) and not np.isfinite(y_raw).all():
+        raise ValueError("Non-finite labels are not allowed in evaluation metrics.")
+    if not np.isin(y_raw, (0, 1)).all():
         raise ValueError("y_true must contain only binary labels {0, 1}.")
+    y = y_raw.astype(np.int8).ravel()
     pos = y == 1
     neg = y == 0
     n_pos = int(pos.sum())
@@ -69,14 +72,17 @@ def compute_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 def compute_pr_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     """Tie-invariant step-wise Average Precision (PR-AUC) matching sklearn; raises on non-finite/non-binary inputs."""
-    y = np.asarray(y_true, dtype=np.int8).ravel()
+    y_raw = np.asarray(y_true)
     s = np.asarray(y_score, dtype=np.float64).ravel()
-    if y.shape != s.shape:
-        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if y_raw.ravel().shape != s.shape:
+        raise ValueError(f"y_true shape {y_raw.ravel().shape} != y_score shape {s.shape}")
     if not np.isfinite(s).all():
         raise ValueError("Non-finite prediction scores are not allowed in evaluation metrics.")
-    if not np.isin(y, (0, 1)).all():
+    if np.issubdtype(y_raw.dtype, np.floating) and not np.isfinite(y_raw).all():
+        raise ValueError("Non-finite labels are not allowed in evaluation metrics.")
+    if not np.isin(y_raw, (0, 1)).all():
         raise ValueError("y_true must contain only binary labels {0, 1}.")
+    y = y_raw.astype(np.int8).ravel()
     n_pos = int((y == 1).sum())
     if n_pos == 0 or y.size == 0:
         return float("nan")
@@ -102,6 +108,12 @@ def compute_neighbor_bleed_ratio(
     smooth_sigma: float = 1.5,
 ) -> float:
     """Measure probability bleed onto neighboring sheets ±offset voxels along local CT normal."""
+    if ct.shape != prob.shape or ct.shape != label_map.shape:
+        raise ValueError(f"Shape mismatch: ct={ct.shape}, prob={prob.shape}, label_map={label_map.shape}")
+    if not np.isfinite(ct).all() or not np.isfinite(prob).all():
+        raise ValueError("Non-finite values in ct or prob are not allowed in compute_neighbor_bleed_ratio.")
+    if min(ct.shape) < 2:
+        return float("nan")
     ink_coords = np.argwhere(label_map == LABEL_INK)
     if len(ink_coords) == 0:
         return float("nan")
@@ -203,7 +215,7 @@ def _predict_stos_m1(
 
 
 def _load_ink3d_ckpt(ckpt_path: Path, device: torch.device) -> tuple[str, torch.nn.Module, dict[str, torch.Tensor] | None]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     model_type = str(ckpt["model_type"])
     dino_dim = int(ckpt.get("dino_dim", 480))
     skip_ch = tuple(int(c) for c in ckpt.get("dino_skip_channels", [32, 64, 128]))

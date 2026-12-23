@@ -23,6 +23,8 @@ class TPSResidual:
     kernel: str = "-r"
 
     def evaluate(self, pts_xyz: np.ndarray, *, chunk_size: int = 8192) -> np.ndarray:
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         pts = np.asarray(pts_xyz, dtype=np.float64)
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError(f"Expected (M, 3) points, got {pts.shape}")
@@ -57,15 +59,29 @@ class VolumeTransform:
 
 
 def _parse_tps(raw: dict[str, Any], *, kernel: str = "-r") -> TPSResidual:
+    if kernel != "-r":
+        raise ValueError(f"Unsupported TPS kernel: {kernel!r}")
     scale = float(raw["scale"])
     if not (math.isfinite(scale) and scale > 0.0):
         raise ValueError(f"TPS scale must be finite and > 0, got {raw['scale']!r}")
+    centre = np.asarray(raw["centre"], dtype=np.float64)
+    control_points = np.asarray(raw["control_points"], dtype=np.float64)
+    weights = np.asarray(raw["weights"], dtype=np.float64)
+    affine = np.asarray(raw["affine"], dtype=np.float64)
+    for name, arr in (
+        ("centre", centre),
+        ("control_points", control_points),
+        ("weights", weights),
+        ("affine", affine),
+    ):
+        if not np.isfinite(arr).all():
+            raise ValueError(f"TPS {name} contains non-finite values")
     return TPSResidual(
-        centre=np.asarray(raw["centre"], dtype=np.float64),
+        centre=centre,
         scale=scale,
-        control_points=np.asarray(raw["control_points"], dtype=np.float64),
-        weights=np.asarray(raw["weights"], dtype=np.float64),
-        affine=np.asarray(raw["affine"], dtype=np.float64),
+        control_points=control_points,
+        weights=weights,
+        affine=affine,
         kernel=kernel,
     )
 
@@ -88,12 +104,16 @@ def load_transform_json(source: str | Path | dict[str, Any]) -> VolumeTransform:
     def_raw = raw.get("deformation")
     fwd_tps = None
     inv_tps = None
-    if isinstance(def_raw, dict) and def_raw.get("model") == "thin-plate-spline":
-        kernel = str(def_raw.get("kernel", "-r"))
-        fwd_tps = _parse_tps(def_raw, kernel=kernel)
-        inv_raw = def_raw.get("inverse")
-        if isinstance(inv_raw, dict) and "weights" in inv_raw:
-            inv_tps = _parse_tps(inv_raw, kernel=kernel)
+    if isinstance(def_raw, dict):
+        model_name = def_raw.get("model")
+        if model_name is not None and model_name != "thin-plate-spline":
+            raise ValueError(f"Unsupported deformation model: {model_name!r}")
+        if model_name == "thin-plate-spline":
+            kernel = str(def_raw.get("kernel", "-r"))
+            fwd_tps = _parse_tps(def_raw, kernel=kernel)
+            inv_raw = def_raw.get("inverse")
+            if isinstance(inv_raw, dict) and "weights" in inv_raw:
+                inv_tps = _parse_tps(inv_raw, kernel=kernel)
 
     fix_lm = np.asarray(raw.get("fixed_landmarks", []), dtype=np.float64).reshape(-1, 3)
     mov_lm = np.asarray(raw.get("moving_landmarks", []), dtype=np.float64).reshape(-1, 3)

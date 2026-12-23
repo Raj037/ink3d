@@ -40,7 +40,9 @@ class ScribbleInkLoss(nn.Module):
         self.air_bleed_weight = float(air_bleed_weight)
         self.sheet_aux_weight = float(sheet_aux_weight)
         self.label_smoothing = float(label_smoothing)
-        self.class_shares = dict(class_shares or DEFAULT_CLASS_SHARES)
+        if not (0.0 <= self.label_smoothing < 1.0):
+            raise ValueError(f"label_smoothing must be in [0, 1), got {label_smoothing!r}")
+        self.class_shares = dict(DEFAULT_CLASS_SHARES if class_shares is None else class_shares)
 
     def forward(
         self,
@@ -62,7 +64,8 @@ class ScribbleInkLoss(nn.Module):
         """
         logits = ink_logits[:, 0]
         device = logits.device
-        zero = logits.sum() * 0.0
+        # Avoid summing all voxels in float16 or touching inf/nan on LABEL_IGNORE voxels.
+        zero = logits.reshape(-1)[:0].float().sum()
 
         present_classes = [c for c in self.class_shares if bool((label_map == c).any())]
         if not present_classes:

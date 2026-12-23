@@ -50,14 +50,17 @@ def _select_device(requested: str | None = None) -> torch.device:
 
 
 def _compute_roc_auc_fast(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    y = np.asarray(y_true, dtype=np.int8).ravel()
+    y_raw = np.asarray(y_true)
     s = np.asarray(y_score, dtype=np.float64).ravel()
-    if y.shape != s.shape:
-        raise ValueError(f"y_true shape {y.shape} != y_score shape {s.shape}")
+    if y_raw.ravel().shape != s.shape:
+        raise ValueError(f"y_true shape {y_raw.ravel().shape} != y_score shape {s.shape}")
     if not np.isfinite(s).all():
         raise ValueError("Non-finite prediction scores are not allowed in _compute_roc_auc_fast")
-    if not np.isin(y, (0, 1)).all():
+    if np.issubdtype(y_raw.dtype, np.floating) and not np.isfinite(y_raw).all():
+        raise ValueError("Non-finite labels are not allowed in _compute_roc_auc_fast")
+    if not np.isin(y_raw, (0, 1)).all():
         raise ValueError("y_true must contain only binary labels {0, 1}")
+    y = y_raw.astype(np.int8).ravel()
     pos = y == 1
     neg = y == 0
     n_pos = int(pos.sum())
@@ -347,7 +350,8 @@ class CropDataset3D(Dataset):
             )
             nz = ct > 0
             if bool(nz.any()):
-                max_val = 255.0 if float(ct.max()) > 1.5 else 1.0
+                cmax = float(ct.max())
+                max_val = 65535.0 if cmax > 255.5 else (255.0 if cmax > 1.5 else 1.0)
                 x = ct / max_val
                 if random.random() < 0.7:
                     gamma = math.exp(random.uniform(-0.25, 0.25))
@@ -623,7 +627,7 @@ def main(argv: list[str] | None = None) -> None:
     ).to(device)
 
     if args.init_from is not None:
-        init_ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
+        init_ckpt = torch.load(args.init_from, map_location=device, weights_only=True)
         model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
         dino_sd = init_ckpt.get("dino_unfrozen_state_dict")
         if dino_sd and dino_extractor is not None and hasattr(dino_extractor, "backbone"):
@@ -728,7 +732,7 @@ def main(argv: list[str] | None = None) -> None:
     start_epoch = 0
     best_score = -1e9
     if args.resume and latest_path.is_file():
-        ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+        ckpt = torch.load(latest_path, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model_state_dict"])
         if ema_model is not None and "ema_state_dict" in ckpt:
             ema_model.load_state_dict(ckpt["ema_state_dict"])

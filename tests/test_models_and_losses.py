@@ -79,3 +79,21 @@ def test_anti_bleed_loss_penalizes_verso_predictions() -> None:
 
     assert float(l_bleed["bleed_loss"]) > float(l_clean["bleed_loss"]) * 10.0
     assert float(l_bleed["total_loss"]) > float(l_clean["total_loss"])
+
+
+def test_scribble_loss_finite_on_float16_and_ignored_inf() -> None:
+    crit = ScribbleInkLoss()
+    lbl = torch.full((1, 16, 16, 16), LABEL_IGNORE, dtype=torch.long)
+    lbl[0, 0, 0, 0] = LABEL_INK
+    lbl[0, 0, 0, 1] = LABEL_NO_INK
+    logits_f16 = torch.full((1, 1, 16, 16, 16), 20.0, dtype=torch.float16)
+    out_f16 = crit(logits_f16, lbl)
+    assert torch.isfinite(out_f16["total_loss"])
+
+    logits_f32 = torch.zeros((1, 1, 4, 4, 4), dtype=torch.float32)
+    logits_f32[0, 0, 3, 3, 3] = float("inf")
+    lbl2 = torch.full((1, 4, 4, 4), LABEL_IGNORE, dtype=torch.long)
+    lbl2[0, 0, 0, 0] = LABEL_INK
+    lbl2[0, 0, 0, 1] = LABEL_NO_INK
+    out_inf = crit(logits_f32, lbl2)
+    assert torch.isfinite(out_inf["total_loss"])

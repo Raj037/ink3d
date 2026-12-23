@@ -130,7 +130,10 @@ class DinoVolFeatureExtractor(nn.Module):
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"DINOVOL checkpoint not found: {ckpt_path}")
 
-        checkpoint: dict[str, Any] = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        try:
+            checkpoint: dict[str, Any] = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except Exception:
+            checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         raw_cfg = checkpoint.get("config")
         if not isinstance(raw_cfg, dict):
             raise ValueError(f"DINOVOL checkpoint {ckpt_path} is missing 'config' dict")

@@ -130,3 +130,23 @@ def test_load_transform_rejects_bad_4x4_row_and_invalid_tps_scale() -> None:
         }
         with pytest.raises(ValueError, match="scale"):
             load_transform_json(bad_tps)
+
+
+def test_tps_rejects_bad_chunk_size_and_unknown_deformation_model() -> None:
+    import pytest
+    from ink3d.transforms import TPSResidual
+
+    tps = TPSResidual(np.zeros(3), 1.0, np.zeros((1, 3)), np.zeros((1, 3)), np.zeros((4, 3)))
+    for bad_cs in (0, -1):
+        with pytest.raises(ValueError, match="chunk_size"):
+            tps.evaluate(np.ones((2, 3)), chunk_size=bad_cs)
+
+    with pytest.raises(ValueError, match="Unsupported deformation model"):
+        load_transform_json(
+            {
+                "schema_version": "1.3.0",
+                "fixed_volume": "fixed.zarr",
+                "transformation_matrix": np.eye(4)[:3].tolist(),
+                "deformation": {"model": "bspline"},
+            }
+        )
